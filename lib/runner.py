@@ -1,27 +1,40 @@
 """
-Ragnarok — lib/runner.py
+Ragnarök — lib/runner.py
 Valhalla Security Labs
 
 The subprocess wrapper every stage calls. Responsibilities:
 
 1. Execute external tools with hard timeouts, never hang.
-2. Log every invocation to events.jsonl (machine) + ragnarok.log (human),
-   with automatic secret redaction honoring config.yaml's logging.redact_secrets
-   and logging.redact_patterns.
-3. Enforce safety rails (deny_cidrs + enforced run_dir/scope.json policy)
-   on any host before a stage touches it.
-4. Enforce consecutive-error circuit breaking (thread-safe).
-5. Provide a consistent RunResult object and surface redacted stderr tails
-   in both events.jsonl and ragnarok.log on failure or timeout.
+2. Retry transient failures (connection reset, 429/too-many-requests, temporary
+   DNS, network-unreachable) with exponential backoff + jitter — "try hard
+   before giving up" — WITHOUT retrying genuine timeouts by default (a 30-min
+   nmap timeout must not become 90 minutes). See `runner.*` in config.yaml.
+3. Precision rate limiting: a profile-scaled minimum interval between launches,
+   global and optionally per-host, so traffic mimics real human pacing and
+   respects a program's rules of engagement.
+4. Consistent User-Agent / header plumbing for every stage (static UA or a
+   rotating pool), including the active bug-bounty research header.
+5. Log every invocation to events.jsonl (machine) + ragnarok.log (human), with
+   automatic secret redaction honoring logging.redact_secrets / redact_patterns.
+6. Enforce safety rails (deny_cidrs + enforced run_dir/scope.json policy) on any
+   host before a stage touches it, plus a thread-safe consecutive-error breaker.
+7. Provide a consistent RunResult object and surface redacted stderr tails in
+   both logs on failure or timeout.
+8. Optional bounded parallelism for per-host loops (opt-in; sequential default).
 
 Design notes:
-- One Runner instance per run, shared across all stages.
+- One Runner instance per run, shared across all stages (thread-safe).
 - Runner is *not* responsible for parsing tool output into JSON — stages do
-  that. Runner guarantees "the process ran safely, here's what came back,
-  and here's the redacted audit trail."
-- Safety rail on deny_cidrs (and enforced scope.json when present) is checked
-  in `guard_host()`, which `run()` invokes automatically whenever
-  `safe_check=True` and `host != "all"`.
+  that. Runner guarantees "the process ran safely, here's what came back, here's
+  the redacted audit trail, and transient hiccups were retried."
+- Safety rail on deny_cidrs (and enforced scope.json when present) is checked in
+  `guard_host()`, which `run()` invokes automatically whenever `safe_check=True`
+  and `host != "all"`. Safety is NEVER retried or rate-bypassed.
+
+Backward compatibility: the public surface (Runner(run_dir, cfg, quiet),
+.run(...), .run_per_host(...), .guard_host(), .resolve_host(), .log_event(),
+.redact_text/.redact_obj, .reset_circuit_breaker, RunResult) is preserved. New
+behavior is additive and defaulted.
 """
 
 from __future__ import annotations
@@ -29,6 +42,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import random
 import re
 import shlex
 import socket
@@ -36,6 +50,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -59,6 +75,23 @@ _SENSITIVE_CONFIG_PATHS = (
     ("mail", "password"),
 )
 
+# Fallback UA if config carries none.
+_FALLBACK_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+
+# Transient-failure signals in a tool's stderr → safe to retry (idempotent recon).
+_TRANSIENT_STDERR_RE = re.compile(
+    r"(connection reset|connection timed out|temporarily unavailable|"
+    r"temporary failure in name resolution|network is unreachable|"
+    r"no route to host|connection refused|timed out|"
+    r"too many requests|rate.?limit|try again|"
+    r"\b(?:429|502|503|504)\b|service unavailable|bad gateway|gateway time-?out)",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_RE = re.compile(r"(too many requests|rate.?limit|\b429\b)", re.IGNORECASE)
+
 
 # -----------------------------------------------------------------------------
 # Result object
@@ -77,6 +110,9 @@ class RunResult:
     dry_run: bool = False
     error: Optional[str] = None
     cmd: list[str] = field(default_factory=list)
+    # --- additive fields (safe for positional construction; appended last) ---
+    attempts: int = 1
+    rate_limited: bool = False
 
 
 # -----------------------------------------------------------------------------
@@ -177,16 +213,50 @@ class Runner:
             try:
                 self.deny_networks.append(ipaddress.ip_network(cidr, strict=False))
             except ValueError:
-                self._log_human(
-                    "WARN", f"Invalid deny_cidr in config: {cidr!r} — skipped"
-                )
+                self._log_human("WARN", f"Invalid deny_cidr in config: {cidr!r} — skipped")
         self.max_consecutive_errors = int(safety.get("max_consecutive_errors", 25))
         self._consecutive_errors = 0
 
-        # Lazy-cached scope.json defense-in-depth policy (auto-reloads on mtime change)
-        self._scope_path = self.run_dir / "scope.json"
-        self._scope_mtime: Optional[float] = None
-        self._scope_policy: Optional[dict] = None
+        # --- Profile (scales rate limits) --------------------------------------
+        prof = self.config.get("profile", {}) or {}
+        active = str(prof.get("active", "balanced"))
+        active_prof = prof.get(active) if isinstance(prof.get(active), dict) else {}
+        try:
+            self.rate_multiplier = float((active_prof or {}).get("rate_multiplier", 1.0)) or 1.0
+        except (TypeError, ValueError):
+            self.rate_multiplier = 1.0
+
+        # --- Rate limiting ------------------------------------------------------
+        rate = self.config.get("rate", {}) or {}
+        try:
+            self._global_min_interval = max(0.0, float(rate.get("global_min_interval_seconds", 0.0)))
+        except (TypeError, ValueError):
+            self._global_min_interval = 0.0
+        try:
+            self._max_workers = max(1, int(rate.get("global_max_concurrent_hosts", 1)))
+        except (TypeError, ValueError):
+            self._max_workers = 1
+        self._rl_lock = threading.Lock()
+        self._last_global = 0.0
+        self._last_host: dict[str, float] = {}
+
+        # --- Retry policy -------------------------------------------------------
+        rc = self.config.get("runner", {}) or {}
+        self._default_retries = max(0, int(rc.get("retries", 2)))
+        self._retry_on_timeout = bool(rc.get("retry_on_timeout", False))
+        self._retry_base = max(0.0, float(rc.get("retry_backoff_seconds", 2.0)))
+        self._retry_max = max(0.0, float(rc.get("retry_backoff_max_seconds", 30.0)))
+        self._retry_jitter = max(0.0, float(rc.get("retry_jitter_seconds", 0.5)))
+
+        # --- User-Agent / headers ----------------------------------------------
+        http = self.config.get("http", {}) or {}
+        headers = http.get("headers", {}) or {}
+        self._static_headers = {str(k): str(v) for k, v in headers.items()}
+        self._ua_static = str(http.get("user_agent") or headers.get("User-Agent") or _FALLBACK_UA)
+        rot = http.get("user_agent_rotation", {}) or {}
+        self._ua_rotate = bool(rot.get("enabled", False))
+        self._ua_strategy = str(rot.get("strategy", "per_host"))
+        self._ua_pool = [str(a) for a in (rot.get("agents") or []) if str(a).strip()]
 
         # Run metadata (written once at init so we always know what ran)
         self._write_run_header()
@@ -253,6 +323,41 @@ class Runner:
         return value
 
     # ------------------------------------------------------------------
+    # User-Agent / header plumbing (used by stages when building commands)
+    # ------------------------------------------------------------------
+
+    def user_agent(self, host: Optional[str] = None) -> str:
+        """Pick a User-Agent. With rotation enabled: 'per_host' is deterministic
+        (same host → same UA within a run), 'per_request' is random. Otherwise
+        the static http.user_agent is returned."""
+        if self._ua_rotate and self._ua_pool:
+            if self._ua_strategy == "per_request" or not host:
+                return random.choice(self._ua_pool)
+            idx = zlib.crc32(host.encode("utf-8", "ignore")) % len(self._ua_pool)
+            return self._ua_pool[idx]
+        return self._ua_static
+
+    def request_headers(self, host: Optional[str] = None,
+                        extra: Optional[dict] = None) -> dict[str, str]:
+        """Full header set for an HTTP request to `host`: configured static
+        headers (which already include the active BBP research header, injected
+        by ragnarok.py) + the chosen User-Agent + any per-call extras."""
+        headers = dict(self._static_headers)
+        headers["User-Agent"] = self.user_agent(host)
+        if extra:
+            headers.update({str(k): str(v) for k, v in extra.items()})
+        return headers
+
+    def header_cli_args(self, host: Optional[str] = None, flag: str = "-H",
+                        extra: Optional[dict] = None) -> list[str]:
+        """Flatten request_headers() into CLI args, e.g.
+        ['-H', 'User-Agent: ...', '-H', 'Accept: ...'] for httpx/ffuf/nuclei."""
+        args: list[str] = []
+        for k, v in self.request_headers(host, extra).items():
+            args += [flag, f"{k}: {v}"]
+        return args
+
+    # ------------------------------------------------------------------
     # Logging
     # ------------------------------------------------------------------
 
@@ -293,6 +398,10 @@ class Runner:
             "run_dir": str(self.run_dir),
             "dry_run": self.dry_run,
             "redact_secrets": self.redact_secrets,
+            "rate_multiplier": self.rate_multiplier,
+            "global_min_interval": self._global_min_interval,
+            "default_retries": self._default_retries,
+            "ua_rotation": self._ua_rotate,
             "config_keys": sorted(self.config.keys()),
         }
         with self._lock:
@@ -300,23 +409,78 @@ class Runner:
                 f.write(json.dumps(header, default=str) + "\n")
 
     # ------------------------------------------------------------------
+    # Rate limiting (profile-scaled min interval, global + per-host)
+    # ------------------------------------------------------------------
+
+    def _rate_sleep(self, host: str, min_interval: float) -> None:
+        """Block until enough time has elapsed since the last launch. Intervals
+        are scaled by the active profile's rate_multiplier (stealth → slower,
+        aggressive → faster). Serialized so parallel workers still pace out."""
+        g = self._global_min_interval / self.rate_multiplier if self._global_min_interval else 0.0
+        h = (min_interval / self.rate_multiplier) if (min_interval and host and host != "all") else 0.0
+        if g <= 0.0 and h <= 0.0:
+            return
+        with self._rl_lock:
+            now = time.monotonic()
+            wait = 0.0
+            if g > 0.0:
+                wait = max(wait, g - (now - self._last_global))
+            if h > 0.0:
+                wait = max(wait, h - (now - self._last_host.get(host, 0.0)))
+            if wait > 0.0:
+                time.sleep(wait)
+            stamp = time.monotonic()
+            self._last_global = stamp
+            if h > 0.0:
+                self._last_host[host] = stamp
+
+    # ------------------------------------------------------------------
+    # Transient-failure classification (for retry)
+    # ------------------------------------------------------------------
+
+    def _classify(self, returncode: int, stderr: str, timed_out: bool,
+                  missing_tool: bool) -> tuple[bool, bool]:
+        """Return (is_transient, is_rate_limited)."""
+        if missing_tool or returncode in (126, 127):
+            return False, False            # tool missing / permission → never retry
+        rate_limited = bool(stderr and _RATE_LIMIT_RE.search(stderr))
+        if timed_out:
+            return self._retry_on_timeout, rate_limited
+        if stderr and _TRANSIENT_STDERR_RE.search(stderr):
+            return True, rate_limited
+        return False, rate_limited
+
+    def _backoff(self, attempt: int, rate_limited: bool) -> float:
+        base = min(self._retry_max, self._retry_base * (2 ** max(0, attempt - 1)))
+        if rate_limited:
+            base = min(self._retry_max, base * 2.0)   # back off harder on 429s
+        return base + random.uniform(0.0, self._retry_jitter)
+
+    # ------------------------------------------------------------------
     # Safety rail: deny_cidrs + enforced scope.json
     # ------------------------------------------------------------------
 
     def _load_scope_policy(self) -> Optional[dict]:
-        """Lazily load run_dir/scope.json if present and reload if modified."""
-        if not self._scope_path.exists():
+        if not self._scope_path_exists():
             return None
         try:
             mtime = self._scope_path.stat().st_mtime
             if self._scope_mtime != mtime:
-                self._scope_policy = json.loads(
-                    self._scope_path.read_text(encoding="utf-8")
-                )
+                self._scope_policy = json.loads(self._scope_path.read_text(encoding="utf-8"))
                 self._scope_mtime = mtime
             return self._scope_policy
         except (OSError, json.JSONDecodeError):
             return None
+
+    # scope.json state (kept as attributes; initialized lazily)
+    _scope_path = None  # type: ignore[assignment]
+    _scope_mtime: Optional[float] = None
+    _scope_policy: Optional[dict] = None
+
+    def _scope_path_exists(self) -> bool:
+        if self._scope_path is None:
+            self._scope_path = self.run_dir / "scope.json"
+        return self._scope_path.exists()
 
     def resolve_host(self, host: str) -> list[str]:
         """Resolve a hostname to IPs. Returns [] on failure. Never raises."""
@@ -324,14 +488,11 @@ class Runner:
             h = _normalize_host_only(host)
             if not h:
                 return []
-
-            # If it's already an IP, return as-is
             try:
                 ipaddress.ip_address(h)
                 return [h]
             except ValueError:
                 pass
-
             infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
             ips: list[str] = []
             for _family, _, _, _, sockaddr in infos:
@@ -346,28 +507,24 @@ class Runner:
         """
         Check whether a host is safe and in-scope to scan.
 
-        Returns (safe, reason). A host is UNSAFE if:
+        UNSAFE if:
           1. run_dir/scope.json has enforced=true and the host matches
              out_of_scope_hosts or falls outside in_scope_hosts.
-          2. Any of its resolved IPs falls inside a configured deny_cidr.
-
-        A host that doesn't resolve (and passes scope policy) is allowed
-        through so the stage can report a clearer DNS/connection error.
+          2. Any resolved IP falls inside a configured deny_cidr.
+        A host that doesn't resolve (and passes scope policy) is allowed through
+        so the stage can report a clearer DNS/connection error.
         """
         norm_host = _normalize_host_only(host)
 
-        # 1. Defense-in-depth scope.json check (if enforced for this run)
         policy = self._load_scope_policy()
         if policy and policy.get("enforced") is True and norm_host:
             oos = policy.get("out_of_scope_hosts") or []
             if any(_host_matches_rule(norm_host, rule) for rule in oos):
                 return False, f"{norm_host} explicitly out-of-scope in scope.json"
-
             in_scope = policy.get("in_scope_hosts") or []
             if in_scope and not any(_host_matches_rule(norm_host, rule) for rule in in_scope):
                 return False, f"{norm_host} not listed in scope.json in_scope_hosts"
 
-        # 2. deny_cidrs check
         if not self.deny_networks:
             return True, "ok"
 
@@ -404,9 +561,7 @@ class Runner:
                 f"Circuit breaker: {count} consecutive errors. "
                 f"Aborting further calls in this Runner.",
             )
-            raise RuntimeError(
-                f"Circuit breaker tripped after {count} consecutive errors"
-            )
+            raise RuntimeError(f"Circuit breaker tripped after {count} consecutive errors")
 
     def reset_circuit_breaker(self) -> None:
         with self._lock:
@@ -426,197 +581,139 @@ class Runner:
         cwd: Optional[Path] = None,
         env: Optional[dict] = None,
         safe_check: bool = True,
+        retries: Optional[int] = None,
+        min_interval: float = 0.0,
     ) -> RunResult:
         """
-        Execute a subprocess with timeout, redacted logging, and safety rails.
+        Execute a subprocess with timeout, retry, rate limiting, redacted
+        logging, and safety rails.
 
-        Parameters
-        ----------
-        stage : str
-            Stage name ("scope", "httpx", "nmap", ...) for log correlation.
-        host : str
-            Host this invocation is for, or "all" for stage-wide commands
-            (e.g. subfinder expanding a wildcard, httpx reading a file).
-        cmd : list[str] | str
-            Command. Strings are shlex-split (no shell=True, no injection).
-        timeout : int
-            Hard timeout in seconds. Process is killed on expiry.
-        stdout_path : Path, optional
-            If given, stdout is written atomically here in addition to being
-            returned. Stages use this for large outputs.
-        cwd : Path, optional
-            Working directory for the subprocess.
-        env : dict, optional
-            Extra environment variables merged over os.environ.
-        safe_check : bool
-            If True (default) and host != "all", run guard_host first.
-            A denied host raises no exception — it returns RunResult with
-            ok=False and error="denied:<reason>".
+        New (all optional, defaulted — existing call sites are unchanged):
+          retries : override the configured transient-retry count for this call.
+          min_interval : per-host minimum seconds between launches (profile-scaled)
+                         for pacing a chatty per-host loop.
         """
         # --- 1. Normalize command ------------------------------------------
-        if isinstance(cmd, str):
-            argv = shlex.split(cmd)
-        else:
-            argv = list(cmd)
+        argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
 
-        # --- 2. Safety rail ------------------------------------------------
+        # --- 2. Safety rail (never retried / never rate-bypassed) ----------
         if safe_check and host != "all":
             safe, reason = self.guard_host(host)
             if not safe:
                 self.log_event(stage, host, "denied", reason=reason, cmd=argv)
                 self._log_human("BLOCK", f"[{stage}] {host} — {reason}")
-                return RunResult(
-                    ok=False,
-                    returncode=-1,
-                    stdout="",
-                    stderr="",
-                    duration=0.0,
-                    error=f"denied:{reason}",
-                    cmd=argv,
-                )
+                return RunResult(ok=False, returncode=-1, stdout="", stderr="",
+                                 duration=0.0, error=f"denied:{reason}", cmd=argv)
 
         if not argv:
             self.log_event(stage, host, "error", error="empty command")
-            return RunResult(
-                ok=False,
-                returncode=-1,
-                stdout="",
-                stderr="",
-                duration=0.0,
-                error="empty command",
-                cmd=[],
-            )
+            return RunResult(ok=False, returncode=-1, stdout="", stderr="",
+                             duration=0.0, error="empty command", cmd=[])
 
         # --- 3. Dry-run short circuit --------------------------------------
         if self.dry_run:
             self.log_event(stage, host, "dry_run", cmd=argv)
-            self._log_human(
-                "DRY",
-                f"[{stage}] {host} — would run: {shlex.join(argv)}",
-            )
-            return RunResult(
-                ok=True,
-                returncode=0,
-                stdout="",
-                stderr="",
-                duration=0.0,
-                dry_run=True,
-                cmd=argv,
-            )
+            self._log_human("DRY", f"[{stage}] {host} — would run: {shlex.join(argv)}")
+            return RunResult(ok=True, returncode=0, stdout="", stderr="",
+                             duration=0.0, dry_run=True, cmd=argv)
 
         tool_name = argv[0]
-
-        # --- 4. Execute ----------------------------------------------------
         merged_env = os.environ.copy()
         if env:
             merged_env.update(env)
 
-        t0 = self._now()
-        timed_out = False
-        missing_tool = False
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(cwd) if cwd else None,
-                env=merged_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            returncode = proc.returncode
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-        except subprocess.TimeoutExpired as e:
-            timed_out = True
-            returncode = 124
-            stdout = _decode_stream(e.stdout)
-            stderr = _decode_stream(e.stderr)
-            stderr = (stderr + f"\n[runner] killed after {timeout}s").strip()
-        except FileNotFoundError:
-            missing_tool = True
-            returncode = 127
-            stdout = ""
-            stderr = f"tool not found: {tool_name}"
-        except PermissionError as e:
-            returncode = 126
-            stdout = ""
-            stderr = f"permission denied: {e}"
-        except Exception as e:  # noqa: BLE001 — log and return, never crash a stage
-            returncode = 1
-            stdout = ""
-            stderr = f"unexpected error: {e!r}"
+        max_attempts = 1 + (self._default_retries if retries is None else max(0, int(retries)))
 
-        duration = round(self._now() - t0, 2)
+        attempt = 0
+        stdout = stderr = ""
+        returncode = 1
+        timed_out = missing_tool = False
+        rate_limited = False
+        loop_start = self._now()
 
-        # --- 5. Persist stdout atomically if requested ---------------------
+        while True:
+            attempt += 1
+            self._rate_sleep(host, min_interval)
+            t0 = self._now()
+            timed_out = missing_tool = False
+            try:
+                proc = subprocess.run(
+                    argv, cwd=str(cwd) if cwd else None, env=merged_env,
+                    capture_output=True, text=True, timeout=timeout,
+                )
+                returncode = proc.returncode
+                stdout = proc.stdout or ""
+                stderr = proc.stderr or ""
+            except subprocess.TimeoutExpired as e:
+                timed_out = True
+                returncode = 124
+                stdout = _decode_stream(e.stdout)
+                stderr = (_decode_stream(e.stderr) + f"\n[runner] killed after {timeout}s").strip()
+            except FileNotFoundError:
+                missing_tool = True
+                returncode = 127
+                stdout = ""
+                stderr = f"tool not found: {tool_name}"
+            except PermissionError as e:
+                returncode = 126
+                stdout = ""
+                stderr = f"permission denied: {e}"
+            except Exception as e:  # noqa: BLE001 — log and return, never crash a stage
+                returncode = 1
+                stdout = ""
+                stderr = f"unexpected error: {e!r}"
+
+            ok = (returncode == 0) and not timed_out and not missing_tool
+            transient, rl = self._classify(returncode, stderr, timed_out, missing_tool)
+            rate_limited = rate_limited or rl
+
+            if ok or not transient or attempt >= max_attempts:
+                break
+
+            wait = self._backoff(attempt, rl)
+            self.log_event(stage, host, "retry", attempt=attempt, max_attempts=max_attempts,
+                           returncode=returncode, rate_limited=rl, backoff=round(wait, 2),
+                           stderr_tail=_compact_tail(stderr, 160))
+            self._log_human("RETRY",
+                            f"[{stage}] {host} — transient failure (rc={returncode}), "
+                            f"attempt {attempt}/{max_attempts}, retrying in {wait:.1f}s")
+            time.sleep(wait)
+
+        duration = round(self._now() - loop_start, 2)
+
+        # --- Persist stdout atomically if requested (final attempt) --------
         if stdout_path is not None and stdout:
             try:
                 _write_text_atomic(Path(stdout_path), stdout)
             except OSError as e:
                 stderr = (stderr + f"\n[runner] could not write stdout to {stdout_path}: {e}").strip()
 
-        # --- 6. Build result -----------------------------------------------
         ok = (returncode == 0) and not timed_out and not missing_tool
         result = RunResult(
-            ok=ok,
-            returncode=returncode,
-            stdout=stdout,
-            stderr=stderr,
-            duration=duration,
-            timed_out=timed_out,
-            missing_tool=missing_tool,
-            error=(
-                None
-                if ok
-                else (
-                    "timeout"
-                    if timed_out
-                    else "missing_tool"
-                    if missing_tool
-                    else f"exit {returncode}"
-                )
-            ),
-            cmd=argv,
+            ok=ok, returncode=returncode, stdout=stdout, stderr=stderr, duration=duration,
+            timed_out=timed_out, missing_tool=missing_tool,
+            error=(None if ok else ("timeout" if timed_out else "missing_tool"
+                   if missing_tool else f"exit {returncode}")),
+            cmd=argv, attempts=attempt, rate_limited=rate_limited,
         )
 
-        # --- 7. Log (redacted) ---------------------------------------------
-        status = (
-            "ok"
-            if ok
-            else (
-                "timeout"
-                if timed_out
-                else "missing_tool"
-                if missing_tool
-                else "error"
-            )
-        )
-        stderr_tail = stderr[-500:] if stderr else ""
-        self.log_event(
-            stage,
-            host,
-            status,
-            cmd=argv,
-            returncode=returncode,
-            duration=duration,
-            stderr_tail=stderr_tail,
-            stdout_bytes=len(stdout),
-        )
+        status = ("ok" if ok else ("timeout" if timed_out else "missing_tool"
+                  if missing_tool else "error"))
+        self.log_event(stage, host, status, cmd=argv, returncode=returncode,
+                       duration=duration, attempts=attempt, rate_limited=rate_limited,
+                       stderr_tail=stderr[-500:] if stderr else "", stdout_bytes=len(stdout))
         if not ok:
             tail_preview = _compact_tail(stderr, max_chars=240)
             tail_suffix = f" | stderr: {tail_preview}" if tail_preview else ""
-            self._log_human(
-                status.upper(),
-                f"[{stage}] {host} — {result.error} ({duration}s, rc={returncode}){tail_suffix}",
-            )
+            self._log_human(status.upper(),
+                            f"[{stage}] {host} — {result.error} ({duration}s, rc={returncode}, "
+                            f"attempts={attempt}){tail_suffix}")
 
-        # --- 8. Circuit breaker --------------------------------------------
         self._record_outcome(ok)
-
         return result
 
     # ------------------------------------------------------------------
-    # Convenience: per-host loop helper
+    # Convenience: per-host loop helper (sequential default; opt-in parallel)
     # ------------------------------------------------------------------
 
     def run_per_host(
@@ -627,43 +724,71 @@ class Runner:
         timeout: int,
         out_path_builder: Optional[Callable[[str], Optional[Path]]] = None,
         stop_on_error: bool = False,
+        *,
+        retries: Optional[int] = None,
+        min_interval: float = 0.0,
+        parallel: bool = False,
+        max_workers: Optional[int] = None,
     ) -> list[tuple[str, RunResult]]:
         """
-        Run a per-host command for each host in order, logging each.
+        Run a per-host command for each host, logging each. Results are returned
+        in input order regardless of execution order.
 
-        - cmd_builder(host) returns the command for that host.
-        - out_path_builder(host) returns where to save stdout (or None).
-        - If stop_on_error is True, the first failure aborts the loop.
-        - Circuit breaker (max_consecutive_errors) still applies.
+        parallel=True fans out across a bounded ThreadPool (max_workers, default
+        config rate.global_max_concurrent_hosts). The rate limiter still paces
+        launches, and stop_on_error is ignored in parallel mode (all submitted
+        hosts complete). Sequential mode is unchanged from before.
         """
+        def _build(host: str):
+            """Return (cmd, out) or raise."""
+            cmd = cmd_builder(host)
+            out = out_path_builder(host) if out_path_builder else None
+            return cmd, out
+
+        def _builder_error(host: str, e: Exception) -> RunResult:
+            self.log_event(stage, host, "error", error=f"builder: {e!r}")
+            self._log_human("ERROR", f"[{stage}] {host} — builder failed: {e!r}")
+            self._record_outcome(False)
+            return RunResult(ok=False, returncode=-1, stdout="", stderr=str(e),
+                             duration=0.0, error=f"builder: {e!r}", cmd=[])
+
+        workers = max_workers or self._max_workers
+        if parallel and workers > 1 and len(hosts) > 1:
+            results_map: dict[str, RunResult] = {}
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                fut_to_host = {}
+                for host in hosts:
+                    try:
+                        cmd, out = _build(host)
+                    except Exception as e:  # noqa: BLE001
+                        results_map[host] = _builder_error(host, e)
+                        continue
+                    fut = ex.submit(self.run, stage, host, cmd, timeout, out,
+                                    retries=retries, min_interval=min_interval)
+                    fut_to_host[fut] = host
+                for fut in as_completed(fut_to_host):
+                    host = fut_to_host[fut]
+                    try:
+                        results_map[host] = fut.result()
+                    except Exception as e:  # noqa: BLE001 — e.g. circuit breaker tripped
+                        self._log_human("ERROR", f"[{stage}] {host} — aborted: {e!r}")
+                        results_map[host] = RunResult(ok=False, returncode=-1, stdout="",
+                                                      stderr=str(e), duration=0.0,
+                                                      error=repr(e), cmd=[])
+            return [(h, results_map[h]) for h in hosts if h in results_map]
+
+        # --- Sequential (default) ---
         results: list[tuple[str, RunResult]] = []
         for host in hosts:
             try:
-                cmd = cmd_builder(host)
-                out = out_path_builder(host) if out_path_builder else None
+                cmd, out = _build(host)
             except Exception as e:  # noqa: BLE001
-                self.log_event(stage, host, "error", error=f"builder: {e!r}")
-                self._log_human("ERROR", f"[{stage}] {host} — builder failed: {e!r}")
-                results.append(
-                    (
-                        host,
-                        RunResult(
-                            ok=False,
-                            returncode=-1,
-                            stdout="",
-                            stderr=str(e),
-                            duration=0.0,
-                            error=f"builder: {e!r}",
-                            cmd=[],
-                        ),
-                    )
-                )
-                self._record_outcome(False)
+                results.append((host, _builder_error(host, e)))
                 if stop_on_error:
                     break
                 continue
-
-            res = self.run(stage, host, cmd, timeout, stdout_path=out)
+            res = self.run(stage, host, cmd, timeout, stdout_path=out,
+                           retries=retries, min_interval=min_interval)
             results.append((host, res))
             if not res.ok and stop_on_error:
                 break

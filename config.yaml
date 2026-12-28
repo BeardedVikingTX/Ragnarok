@@ -93,6 +93,19 @@ orchestrator:
   critical_stages: ["scope", "httpx"]
 
 # -----------------------------------------------------------------------------
+# Runner — transient-failure retry policy (lib/runner.py). Retries idempotent
+# recon tools on network blips (connection reset, 429/too-many-requests,
+# temporary DNS, 502/503/504) with exponential backoff + jitter. Timeouts are
+# NOT retried by default — a long nmap/zap timeout must not triple the run.
+# -----------------------------------------------------------------------------
+runner:
+  retries: 2                     # transient retry attempts (0 = never retry)
+  retry_on_timeout: false        # true = also retry on hard timeouts (careful with long stages)
+  retry_backoff_seconds: 2.0     # base; doubles each attempt (and again on 429)
+  retry_backoff_max_seconds: 30.0
+  retry_jitter_seconds: 0.5      # random 0..N added to each backoff
+
+# -----------------------------------------------------------------------------
 # Execution profiles — one flag (--profile <name> or profile.active below)
 # scales rate limits, timeouts, and aggression across EVERY stage at once,
 # instead of hand-tuning ten sections before each run.
@@ -223,6 +236,7 @@ rate:
   rce_rate_limit_seconds: 1.0
 
   global_max_concurrent_hosts: 3   # how many hosts any one stage processes in parallel
+  global_min_interval_seconds: 0.0 # runner-wide floor between tool launches (0 = off; scaled by profile)
 
 # -----------------------------------------------------------------------------
 # Authentication — generic authenticated-scanning support shared across
