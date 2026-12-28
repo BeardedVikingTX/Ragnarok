@@ -45,6 +45,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from lib import ledger, notifier
+from lib import crt, findings_io, page_inventory
 from lib.normalize import dedupe_urls, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import ARTIFACTS
@@ -355,6 +356,7 @@ def _aggregate_url_inventory(run_dir: Path, host: str, base_url: str) -> tuple[l
         "nuclei": _load_nuclei_urls(run_dir, host),
         "nikto":  _load_nikto_urls(run_dir, host),
         "zap":    _load_zap_urls(run_dir, host),
+        "site_mapping": page_inventory.load_site_mapping_urls(run_dir, host),
     }
     all_urls: list[str] = []
     for u in by_source.values(): all_urls.extend(u)
@@ -722,6 +724,7 @@ def _ai_classify_finding(cfg: dict, runner: Runner, finding: dict, ai_state: dic
         f"Indicators: {finding.get('evidence', {}).get('indicators')}\n"
         f"Response snippet (240 chars):\n"
         f"{(finding.get('evidence', {}).get('injected', {}).get('body_snippet') or '')[:240]}\n\n"
+        "Weigh the detection indicators above against the intended effect of the payload; only mark is_true_positive true if the evidence genuinely matches the expected exploit behavior for this vulnerability class.\n\n"
         "Return JSON ONLY:\n"
         '{"is_true_positive": true|false, "confidence": "high"|"medium"|"low", '
         '"cwe": "CWE-918", '
@@ -899,7 +902,8 @@ def _format_telegram_summary(run_dir, findings, hosts_processed, duration_s) -> 
                        if rew.get("available") else rew.get("reason", "n/a"))
             lines.append(f"▶ <code>{url}</code>")
             lines.append(f"   💉 <code>{pay}</code> <i>({case})</i>")
-            lines.append(f"   🏷 {crt} • {cwe} • {conf} • {sev}")
+            crt_disp = esc(str(f.get("classification", {}).get("crt_display") or ""))
+            lines.append(f"   🏷 {crt} • {cwe} • CRT: {crt_disp} • {conf}")
             lines.append(f"   💰 {esc(rew_str)}")
         if len(group) > 15:
             lines.append(f"   <i>... +{len(group) - 15} more in artifacts</i>")
@@ -943,6 +947,7 @@ def _scan_host(runner, host, base_url, run_dir, cfg, tier0_cases, tier1_cases,
     requests_made = 0
     findings: list[dict] = []
     finding_counter = 0
+    tested_sigs: set = set()  # (location, path, param) already fuzzed this host
 
     if not urls and ssrf_cfg.get("require_url_inventory", True):
         return findings, {
@@ -984,6 +989,14 @@ def _scan_host(runner, host, base_url, run_dir, cfg, tier0_cases, tier1_cases,
             if sp.location != "url_query" and sp.url and not _is_host_allowed(sp.url):
                 gated_denials += 1
                 continue
+
+            # Optimization: fuzz each (location, path, param) once per host —
+            # the same param reappears on many crawled URLs; re-fuzzing it
+            # wastes the request budget without finding anything new.
+            _sig = (sp.location, urlparse(sp.url).path, sp.name)
+            if _sig in tested_sigs:
+                continue
+            tested_sigs.add(_sig)
 
             points_tested += 1
 
@@ -1101,8 +1114,7 @@ def _scan_host(runner, host, base_url, run_dir, cfg, tier0_cases, tier1_cases,
                     if rate_limit > 0: time.sleep(rate_limit)
 
     for f in findings:
-        f["estimated_reward"] = _estimate_reward(scope_snap,
-                                                  (f.get("classification") or {}).get("severity"))
+        crt.enrich_finding(f, scope_snap)
 
     return findings, {
         "pages_scanned": pages_scanned,
@@ -1203,6 +1215,8 @@ def run_stage(runner: Runner, live_scope_path: Path, run_dir: Path,
 
         _write_host_artifact(out_path, host, base_url, stats, host_findings, stats["url_sources"])
 
+        # Step 5: persist real findings grouped by CWE -> ssrf/<CWE>.json
+        findings_io.save_by_cwe(run_dir, "ssrf", host_findings)
         hosts_processed += 1
         total_requests += stats["points_tested"]
         total_payloads += stats["payloads_sent"]

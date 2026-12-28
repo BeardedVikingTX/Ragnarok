@@ -42,6 +42,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from lib import ledger, notifier
+from lib import crt, findings_io, page_inventory
 from lib.normalize import dedupe_urls, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import ARTIFACTS
@@ -351,6 +352,7 @@ def _aggregate_url_inventory(run_dir: Path, host: str, base_url: str) -> tuple[l
         "nuclei": _load_nuclei_urls(run_dir, host),
         "nikto":  _load_nikto_urls(run_dir, host),
         "zap":    _load_zap_urls(run_dir, host),
+        "site_mapping": page_inventory.load_site_mapping_urls(run_dir, host),
     }
     all_urls: list[str] = []
     for u in by_source.values(): all_urls.extend(u)
@@ -559,6 +561,22 @@ def _analyze_xss_reflection(
     indicators.append("nonce_reflected")
     score = 0.2  # some reflection — not yet exploitable
 
+    # Reflection-context tagging: where did the nonce land? Context decides
+    # exploitability and which payload shape matters, so record it for triage.
+    _np = body_str.find(nonce)
+    _before = body_str[max(0, _np - 400):_np].lower()
+    _after = body_str[_np + len(nonce): _np + len(nonce) + 200].lower()
+    _last_open = _before.rfind("<script")
+    _last_close = _before.rfind("</script>")
+    if _last_open != -1 and _last_open > _last_close:
+        indicators.append("context:script")       # inside a <script> block — high value
+    elif re.search(r'=\s*["\'][^"\']*$', _before):
+        indicators.append("context:attribute")     # inside an HTML attribute value
+    elif _before.rstrip().endswith("<") or re.search(r"<[a-z0-9]*$", _before):
+        indicators.append("context:tag")           # inside a tag name/position
+    else:
+        indicators.append("context:html_text")     # plain HTML text node
+
     # --- 2. Full payload verbatim check ------------------------------------
     if sent_payload in body_str:
         indicators.append("full_payload_verbatim")
@@ -688,6 +706,7 @@ def _ai_classify_finding(cfg: dict, runner: Runner, finding: dict, ai_state: dic
         f"Indicators: {finding.get('evidence', {}).get('indicators')}\n"
         f"Response snippet (240 chars):\n"
         f"{(finding.get('evidence', {}).get('injected', {}).get('body_snippet') or '')[:240]}\n\n"
+        "Weigh the detection indicators above against the intended effect of the payload; only mark is_true_positive true if the evidence genuinely matches the expected exploit behavior for this vulnerability class.\n\n"
         "Return JSON ONLY:\n"
         '{"is_true_positive": true|false, "confidence": "high"|"medium"|"low", '
         '"cwe": "CWE-79", '
@@ -874,7 +893,8 @@ def _format_telegram_summary(run_dir, findings, hosts_processed, duration_s) -> 
                        if rew.get("available") else rew.get("reason", "n/a"))
             lines.append(f"▶ <code>{url}</code>")
             lines.append(f"   💉 <code>{pay}</code> <i>({case})</i>")
-            lines.append(f"   🏷 {crt} • {cwe} • {conf} • {sev}")
+            crt_disp = esc(str(f.get("classification", {}).get("crt_display") or ""))
+            lines.append(f"   🏷 {crt} • {cwe} • CRT: {crt_disp} • {conf}")
             lines.append(f"   💰 {esc(rew_str)}")
         if len(group) > 15:
             lines.append(f"   <i>... +{len(group) - 15} more in artifacts</i>")
@@ -921,6 +941,7 @@ def _scan_host(
     requests_made = 0
     findings: list[dict] = []
     finding_counter = 0
+    tested_sigs: set = set()  # (location, path, param) already fuzzed this host
     dom_xss_surface: list[dict] = []
 
     if not urls and xss_cfg.get("require_url_inventory", True):
@@ -975,6 +996,14 @@ def _scan_host(
                 gated_denials += 1
                 continue
 
+            # Optimization: fuzz each (location, path, param) once per host —
+            # the same param reappears on many crawled URLs; re-fuzzing it
+            # wastes the request budget without finding anything new.
+            _sig = (sp.location, urlparse(sp.url).path, sp.name)
+            if _sig in tested_sigs:
+                continue
+            tested_sigs.add(_sig)
+
             points_tested += 1
 
             # --- Baseline request ------------------------------------------
@@ -1013,26 +1042,11 @@ def _scan_host(
 
                     body_str = (resp_p.get("body") or b"").decode("utf-8", errors="replace")
                     if nonce in body_str:
+                        # The canary is a DETECTOR, not a finding — it only tells
+                        # us this param reflects, so Tier 1 exploit payloads are
+                        # worth sending. We do NOT record a low-confidence finding
+                        # here (that was pure noise); Tier 1 produces the real one.
                         reflected = True
-                        indicators = ["nonce_reflected"]
-                        score = 0.2
-                        confidence = "low"
-                        findings.append(_build_finding(
-                            host, finding_counter + 1, sp, payload, nonce,
-                            case, baseline, resp_p,
-                            {
-                                "indicators": indicators,
-                                "confidence": confidence,
-                                "severity": "low",
-                                "fp_hit": False,
-                                "evidence_snippet": _body_snippet(resp_p.get("body") or b""),
-                                "raw_score": score,
-                                "cwe": "CWE-79",
-                                "crt_category": "xss_reflected",
-                            },
-                            None,
-                        ))
-                        finding_counter += 1
                     if rate_limit > 0: time.sleep(rate_limit)
                 if reflected: break  # one canary hit is enough
 
@@ -1106,8 +1120,7 @@ def _scan_host(
                     break  # exit tier1 loop for this param
 
     for f in findings:
-        f["estimated_reward"] = _estimate_reward(scope_snap,
-                                                  (f.get("classification") or {}).get("severity"))
+        crt.enrich_finding(f, scope_snap)
 
     return findings, {
         "pages_scanned": pages_scanned,
@@ -1211,6 +1224,8 @@ def run_stage(runner: Runner, live_scope_path: Path, run_dir: Path,
         _write_host_artifact(out_path, host, base_url, stats, host_findings,
                              stats["url_sources"], dom_xss_surface)
 
+        # Step 5: persist real findings grouped by CWE -> xss/<CWE>.json
+        findings_io.save_by_cwe(run_dir, "xss", host_findings)
         hosts_processed += 1
         total_requests += stats["points_tested"]
         total_payloads += stats["payloads_sent"]
