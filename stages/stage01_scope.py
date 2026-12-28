@@ -39,10 +39,12 @@ import os
 import re
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-from lib import notifier
+from lib import ai, notifier
 from lib.normalize import (
     dedupe_preserve_order,
     is_valid_domain,
@@ -422,6 +424,108 @@ def _should_run_bruteforce(discovered_count: int, cfg: dict) -> bool:
 
 
 # -----------------------------------------------------------------------------
+# Program name + crt.sh passive fallback + per-tool AI triage
+# -----------------------------------------------------------------------------
+
+def _program_name_from(
+    scope_snap: Optional[ScopeSnapshot],
+    dom_manifest: Optional[DomainsManifest],
+    run_dir: Path,
+) -> str:
+    return (
+        (scope_snap.program_name if scope_snap and scope_snap.program_name else None)
+        or (scope_snap.target_slug if scope_snap and scope_snap.target_slug else None)
+        or (dom_manifest.target_slug if dom_manifest else None)
+        or run_dir.parent.name
+    )
+
+
+def _run_crtsh(
+    runner: Runner,
+    base: str,
+    cfg: dict,
+    scope_snap: Optional[ScopeSnapshot],
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """
+    Passive Certificate-Transparency fallback via crt.sh. Queries crt.sh only —
+    never the target — so it adds coverage without extra load on the program.
+    Stdlib HTTP, fully graceful (offline / HTTP error / bad JSON -> ok:false).
+    """
+    crt_cfg = cfg.get("scope", {}).get("crtsh", {}) or {}
+    timeout = int(crt_cfg.get("request_timeout_seconds", 25))
+    ua = str((cfg.get("http", {}) or {}).get("user_agent") or "Ragnarok")
+    url = f"https://crt.sh/?q=%25.{base}&output=json"
+
+    meta: dict[str, Any] = {
+        "tool": "crtsh", "cmd": ["GET", url], "ok": False,
+        "duration": 0.0, "error": None, "raw_lines": 0,
+    }
+    hosts: list[str] = []
+    removed_oos: list[str] = []
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(body) if body.strip() else []
+        names: set[str] = set()
+        for row in data if isinstance(data, list) else []:
+            if not isinstance(row, dict):
+                continue
+            for field in ("name_value", "common_name"):
+                for line in str(row.get(field, "")).splitlines():
+                    n = line.strip().lstrip("*.").lower()
+                    if n:
+                        names.add(n)
+        meta["ok"] = True
+        meta["raw_lines"] = len(names)
+        parsed = [normalize_domain(n) for n in names]
+        deduped = dedupe_preserve_order([h for h in parsed if h and is_valid_domain(h)])
+        hosts, removed_oos = _filter_out_of_scope(deduped, scope_snap)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+            OSError, json.JSONDecodeError, ValueError) as e:
+        meta["error"] = f"crtsh fetch failed: {e!r}"
+
+    meta["duration"] = round(time.time() - t0, 2)
+    out_path = _save_tool_domain_output(runner.run_dir, "crtsh", f"*.{base}", base, hosts, removed_oos, meta)
+    meta["output_path"] = str(out_path)
+    runner.log_event(
+        "scope", f"*.{base}", "tool_done",
+        tool="crtsh", base=base, kept=len(hosts),
+        removed_out_of_scope=len(removed_oos), ok=meta["ok"], output=meta["output_path"],
+    )
+    return hosts, removed_oos, meta
+
+
+def _triage_tool(
+    runner: Runner,
+    cfg: dict,
+    program_name: str,
+    tool: str,
+    base: str,
+    hosts: list[str],
+    removed_oos: list[str],
+    run_dir: Path,
+    ai_intel: dict[str, list[str]],
+) -> None:
+    """Cheap per-tool AI triage (no-op unless AI + triage enabled). Records the
+    one-line verdict into ai_intel for the stage's Telegram summary."""
+    if not ai.triage_enabled(cfg):
+        return
+    facts = {
+        "discovered_subdomains": len(hosts),
+        "removed_out_of_scope": len(removed_oos),
+        "sample": hosts[:25],
+    }
+    assessment = ai.triage_asset(
+        cfg, runner, program_name=program_name, stage="scope",
+        tool=tool, asset=base, facts=facts, run_dir=run_dir,
+    )
+    if assessment and assessment.get("one_line"):
+        ai_intel.setdefault(base, []).append(f"{tool}: {assessment['one_line']}")
+
+
+# -----------------------------------------------------------------------------
 # Viking / Hacker Telegram Raven Scout Dispatch
 # -----------------------------------------------------------------------------
 
@@ -478,6 +582,7 @@ def format_scope_telegram_dispatch(
     final_hosts: list[str],
     removed_oos: list[str],
     duration_s: float,
+    ai_intel: Optional[dict] = None,
 ) -> str:
     """Build a Viking/Hacker-themed HTML Telegram dispatch for Stage 1."""
     esc = notifier.escape_html
@@ -505,7 +610,7 @@ def format_scope_telegram_dispatch(
         "<b>ᛟ TOOL TELEMETRY</b>",
     ]
 
-    for tool_name in ("subfinder", "amass", "dnsx"):
+    for tool_name in ("subfinder", "amass", "crtsh", "dnsx"):
         st = tool_stats.get(tool_name)
         if not st:
             continue
@@ -576,6 +681,14 @@ def format_scope_telegram_dispatch(
     lines.append("<b>🪙 SPOILS / REWARDS INTEL</b>")
     lines.extend(_format_rewards_lines(scope_snap))
 
+    # AI recon intel (only when triage produced verdicts this run)
+    if ai_intel:
+        lines.append("")
+        lines.append("<b>🤖 AI RECON INTEL</b>")
+        for base, notes in list(ai_intel.items())[:8]:
+            for note in notes[:2]:
+                lines.append(f"  • <code>{esc(base)}</code> — <i>{esc(note)}</i>")
+
     lines.append("")
     lines.append("ᚺ <i>Handing off full_scope.txt to Stage 02 (httpx) — Skál!</i>")
     return "\n".join(lines)
@@ -627,6 +740,9 @@ def run_stage(
     if not wildcards and not regular:
         raise ValueError(f"no valid target entries found in {source_label}")
 
+    program_name = _program_name_from(scope_snap, dom_manifest, run_dir)
+    ai_intel: dict[str, list[str]] = {}
+
     # Persist the normalized input scope for provenance
     _write_text_atomic(
         input_scope_path,
@@ -640,6 +756,7 @@ def run_stage(
         wildcard_discovered[wc] = []
 
     amass_enabled = bool(cfg.get("scope", {}).get("amass", {}).get("enabled", False))
+    crtsh_enabled = bool(cfg.get("scope", {}).get("crtsh", {}).get("enabled", True))
     bruteforce_enabled = bool(
         cfg.get("scope", {}).get("dns_bruteforce", {}).get("enabled", False)
     )
@@ -649,10 +766,11 @@ def run_stage(
         else None
     )
 
-    tool_outputs: dict[str, dict[str, str]] = {"subfinder": {}, "amass": {}, "dnsx": {}}
+    tool_outputs: dict[str, dict[str, str]] = {"subfinder": {}, "amass": {}, "crtsh": {}, "dnsx": {}}
     tool_stats: dict[str, dict[str, Any]] = {
         "subfinder": {"enabled": True, "attempted": 0, "succeeded": 0, "failed": 0, "found": 0, "errors": []},
         "amass": {"enabled": amass_enabled, "attempted": 0, "succeeded": 0, "failed": 0, "found": 0, "errors": []},
+        "crtsh": {"enabled": crtsh_enabled, "attempted": 0, "succeeded": 0, "failed": 0, "found": 0, "errors": []},
         "dnsx": {"enabled": bruteforce_enabled, "attempted": 0, "succeeded": 0, "failed": 0, "found": 0, "errors": []},
     }
     all_removed_oos: list[str] = []
@@ -679,6 +797,7 @@ def run_stage(
             removed_out_of_scope=len(sf_oos),
             output=sf_meta["output_path"],
         )
+        _triage_tool(runner, cfg, program_name, "subfinder", base, sf_hosts, sf_oos, run_dir, ai_intel)
 
     # --- 3. Tool #2: amass (optional, sequentially across every wildcard) --
     if amass_enabled:
@@ -704,6 +823,28 @@ def run_stage(
                 removed_out_of_scope=len(am_oos),
                 output=am_meta["output_path"],
             )
+            _triage_tool(runner, cfg, program_name, "amass", base, am_hosts, am_oos, run_dir, ai_intel)
+
+    # --- 3b. crt.sh passive CT fallback (only when earlier sources came up thin) ---
+    if crtsh_enabled:
+        threshold = int(cfg.get("scope", {}).get("crtsh", {}).get("fallback_threshold", 20))
+        for wc in wildcards:
+            base = wildcard_base(wc)
+            if len(wildcard_discovered[wc]) >= threshold:
+                continue
+            cs_hosts, cs_oos, cs_meta = _run_crtsh(runner, base, cfg, scope_snap)
+            tool_outputs["crtsh"][base] = cs_meta["output_path"]
+            tool_stats["crtsh"]["attempted"] += 1
+            tool_stats["crtsh"]["found"] += len(cs_hosts)
+            if cs_meta["ok"]:
+                tool_stats["crtsh"]["succeeded"] += 1
+            else:
+                tool_stats["crtsh"]["failed"] += 1
+                tool_stats["crtsh"]["errors"].append(f"{base}: {cs_meta.get('error', 'failed')}")
+            all_removed_oos.extend(cs_oos)
+            existing = set(wildcard_discovered[wc])
+            wildcard_discovered[wc].extend(h for h in cs_hosts if h not in existing)
+            _triage_tool(runner, cfg, program_name, "crtsh", base, cs_hosts, cs_oos, run_dir, ai_intel)
 
     # --- 4. Tool #3: dnsx bruteforce fallback (conditional, sequential) ----
     if bruteforce_enabled and bruteforce_wordlist:
@@ -733,6 +874,7 @@ def run_stage(
                 removed_out_of_scope=len(bf_oos),
                 output=bf_meta["output_path"],
             )
+            _triage_tool(runner, cfg, program_name, "dnsx", base, bf_hosts, bf_oos, run_dir, ai_intel)
 
     # --- 5. Assemble wildcard & literal entries + suspect / OOS checks -----
     allowed_bases = [wildcard_base(w) for w in wildcards] + regular
@@ -832,6 +974,7 @@ def run_stage(
             final_hosts=final_hosts,
             removed_oos=unique_removed_oos,
             duration_s=duration_s,
+            ai_intel=ai_intel,
         )
         notifier.send_telegram(cfg, dispatch, parse_mode="HTML", runner=runner, stage="scope")
 

@@ -171,6 +171,22 @@ http:
   verify_tls_allow_self_signed_hosts: []
 
 # -----------------------------------------------------------------------------
+# Enrichment — IP geolocation (country / city / ASN / org) for Stages 2-3.
+#   PRIVACY NOTE: the ip-api.com provider sends target IPs to a third party
+#   over HTTP (no key). Fine for your own programs; disable for stricter clients.
+#   provider "none" uses only the ASN/country httpx & nmap already return.
+# -----------------------------------------------------------------------------
+enrich:
+  geo:
+    enabled: true
+    provider: "ip-api"          # ip-api | none
+    endpoint: "http://ip-api.com/batch"
+    batch_size: 100             # ip-api free: up to 100 IPs/request
+    request_timeout_seconds: 15
+    min_interval_seconds: 1.5   # free tier ~45 req/min — stay well under
+    skip_private: true          # never look up RFC1918 / loopback / link-local
+
+# -----------------------------------------------------------------------------
 # Paths
 # -----------------------------------------------------------------------------
 paths:
@@ -307,6 +323,19 @@ ai:
   max_calls_per_run: 200
   request_timeout_seconds: 60
   retry_attempts: 2
+
+  # Per-tool triage (lib/ai.triage_asset) — a cheap, low-token Claude call after
+  # each tool finishes an asset, saved to the run's intel memory bank. Tuned for
+  # a thin ledger: a small, cheap model + tiny output. Set enabled:false to keep
+  # AI on elsewhere but silence the chatty per-tool calls.
+  triage:
+    enabled: true
+    model: "claude-haiku-5-5"      # cheapest current model; falls back to ai.model
+    max_tokens: 400
+    # Spend tracking: leave unset to reuse ai.pricing (conservative — drains the
+    # ledger no slower than reality). Set real Haiku $/MTok here for accuracy.
+    # input_per_mtok: 0.80
+    # output_per_mtok: 4.00
 
   manual_confirmation:
     enabled: true
@@ -493,6 +522,13 @@ scope:
   dns_bruteforce:
     enabled: false
     min_subdomains_to_skip: 20
+  # crt.sh — passive Certificate-Transparency fallback. Fires when subfinder +
+  # amass came up thinner than fallback_threshold, adding a no-touch data source
+  # (queries crt.sh, never the target). Pure resilience, not extra aggression.
+  crtsh:
+    enabled: true
+    fallback_threshold: 20
+    request_timeout_seconds: 25
   dedupe_case_insensitive: true
   flag_suspect_hosts: true
 
