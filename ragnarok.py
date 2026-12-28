@@ -72,11 +72,17 @@ from lib import ledger
 from lib import values_store as vstore
 from lib.program_loader import (
     ScopeViolation,
+    derive_domains_from_program,
     derive_target_slug,
     enforce,
     filter_hosts_with_reasons,
+    load_program_profile,
     materialize_run_manifests,
+    parse_program_markdown,
     program_json_from_markdown,
+    program_profile_path,
+    save_program_profile,
+    slugify,
 )
 from lib.runner import Runner
 from lib.schema import ARTIFACTS
@@ -348,7 +354,8 @@ def render_banner(console, tier: str, animate: bool = True) -> None:
 
 _HELP_RUN_FLAGS = [
     ("--domains FILE", "Path to domains.txt (required for pipeline runs)."),
-    ("--scope FILE", "OPTIONAL policy (.md/.txt to convert, or reviewed .program.json to enforce)."),
+    ("--scope FILE", "Policy .md/.txt → parse & save a program profile under runs/<slug>/ (then review)."),
+    ("--program NAME", "Run a saved program by name (domains derived from its scope; no --domains needed)."),
     ("--target NAME", "Override target folder slug for runs/<target>/<timestamp>/."),
     ("--services LIST", "Comma-separated stages (default: all). Order always stays canonical."),
     ("--apk FILE", "Path to an .apk file (auto-adds the standalone 'android' stage first)."),
@@ -562,6 +569,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--scope", metavar="FILE",
         help="OPTIONAL. Path to a program policy (.md/.txt to convert, or an already-reviewed .program.json "
              "to enforce). Omit entirely for a plain run with no scope gating.",
+    )
+    ap.add_argument(
+        "--program", metavar="NAME",
+        help="Run a previously saved program profile by name (runs/<slug>/program.json, "
+             "created by --scope <policy.md>). Domains are derived from the saved scope; "
+             "--domains is not required.",
     )
     ap.add_argument(
         "--target", metavar="NAME",
@@ -939,6 +952,86 @@ def resolve_scope_arg(scope_arg: str) -> tuple[Optional[dict], Optional[str]]:
 
     program["_resolved_path"] = str(scope_path)
     return program, None
+
+
+def _prepare_scope_file(scope_arg: str, cfg: dict) -> int:
+    """Parse a program policy (.md/.txt), save a reusable profile under
+    runs/<slug>/ (program.json + domains.txt), print a summary, and STOP.
+    This never runs the pipeline — review, then `--program <name>`."""
+    path = Path(scope_arg).expanduser().resolve()
+    if not path.exists():
+        print(f"[scope] file not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        md = path.read_text(encoding="utf-8", errors="replace")
+        program = parse_program_markdown(md, source_name=path.name)
+    except Exception as e:  # noqa: BLE001
+        print(f"[scope] failed to parse {path.name}: {e!r}", file=sys.stderr)
+        return 2
+
+    runs_dir = (cfg.get("paths", {}) or {}).get("runs_dir", "./runs")
+    slug = slugify(program.get("program_name") or path.stem)
+    prog_path, domains_path = save_program_profile(program, runs_dir, slug)
+
+    domains = derive_domains_from_program(program)
+    wild = [d for d in domains if d.startswith("*.")]
+    lits = [d for d in domains if not d.startswith("*.")]
+    oos = program.get("out_of_scope_hosts") or []
+    rewards = program.get("rewards", {}) or {}
+    model = rewards.get("reward_model", "cash" if rewards.get("currency_amounts_found") else "points")
+    auto = program.get("automated_tools_allowed")
+
+    print(f"[scope] Parsed '{program.get('program_name', path.stem)}' → saved program profile")
+    print(f"        profile : {prog_path}")
+    print(f"        domains : {domains_path}  ({len(wild)} wildcards, {len(lits)} literals)")
+    if oos:
+        print(f"        out-of-scope hosts: {len(oos)}  (e.g. {', '.join(oos[:4])})")
+    if model == "cash":
+        print(f"        rewards : cash bounty table parsed")
+    else:
+        pts = rewards.get("default_points", {})
+        print(f"        rewards : no cash found → default points "
+              f"(crit {pts.get('critical')} / high {pts.get('high')} / med {pts.get('medium')} / low {pts.get('low')})")
+    print()
+    if auto is True:
+        print("        ✅ automated_tools_allowed: true (policy permits tooling)")
+    else:
+        print("        ⚠️  automated_tools_allowed: false (fail-closed — policy did not clearly permit")
+        print("            automated tooling). Confirm against the real policy before running.")
+    print()
+    print("  NEXT: review the saved profile, then launch by name:")
+    print(f"    1. $EDITOR {prog_path}")
+    print(f"       → set \"human_reviewed\": true  (and confirm \"automated_tools_allowed\")")
+    print(f"    2. python3 ragnarok.py --program {slug}")
+    return 0
+
+
+def _load_program_for_run(program_name: str, cfg: dict):
+    """Resolve a saved program profile for a --program run.
+    Returns (program_dict, domains_file, slug, error_message_or_None)."""
+    runs_dir = (cfg.get("paths", {}) or {}).get("runs_dir", "./runs")
+    slug = slugify(program_name)
+    program = load_program_profile(runs_dir, slug)
+    if program is None:
+        return None, None, slug, (
+            f"no saved program '{program_name}' found at {program_profile_path(runs_dir, slug)}. "
+            f"Run `python3 ragnarok.py --scope <policy.md>` first to create it."
+        )
+    try:
+        enforce(program)
+    except ScopeViolation as e:
+        return None, None, slug, (
+            f"{e}\n  Review {program_profile_path(runs_dir, slug)}, set \"human_reviewed\": true "
+            f"(and confirm \"automated_tools_allowed\"), then re-run --program {slug}."
+        )
+    domains_file = Path(runs_dir).expanduser() / slug / "domains.txt"
+    if not domains_file.exists():
+        return None, None, slug, (
+            f"domains.txt missing under {domains_file.parent} — re-run "
+            f"`--scope <policy.md>` to regenerate it."
+        )
+    program["_resolved_path"] = str(program_profile_path(runs_dir, slug))
+    return program, domains_file, slug, None
 
 
 def _write_text_atomic(path: Path, content: str) -> None:
@@ -1401,8 +1494,23 @@ def main() -> int:
     if mgmt_result is not None:
         return mgmt_result
 
+    # --- Prepare mode: --scope <policy.md> parses + saves a program profile ---
+    if args.scope and not args.program and Path(args.scope).expanduser().suffix.lower() in (".md", ".txt"):
+        return _prepare_scope_file(args.scope, cfg)
+
+    # --- Program library: --program <name> derives domains from the saved scope
+    program: Optional[dict] = None
+    scope_status = "none (no --scope given)"
+    if args.program:
+        program, prog_domains_file, _pslug, perr = _load_program_for_run(args.program, cfg)
+        if perr is not None:
+            print(f"[program] {perr}", file=sys.stderr)
+            return 2
+        args.domains = str(prog_domains_file)
+        scope_status = f"{program.get('program_name', args.program)} (program library, enforced)"
+
     if not args.domains:
-        print("error: --domains is required (or pass a management flag — see --help)", file=sys.stderr)
+        print("error: --domains or --program is required (or pass a management flag — see --help)", file=sys.stderr)
         return 2
 
     values = vstore.load_values(cfg)
@@ -1420,9 +1528,7 @@ def main() -> int:
     telegram_status, _ = resolve_telegram_status(cfg)
     bbp_status = resolve_bbp_status(cfg)
 
-    program: Optional[dict] = None
-    scope_status = "none (no --scope given)"
-    if args.scope:
+    if args.scope and not args.program:
         program, stop_msg = resolve_scope_arg(args.scope)
         if stop_msg is not None:
             print(f"[scope] {stop_msg}", file=sys.stderr)

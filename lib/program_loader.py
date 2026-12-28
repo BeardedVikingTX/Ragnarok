@@ -747,6 +747,13 @@ def parse_program_markdown(md_text: str, source_name: str = "") -> dict:
             asset_restrictions[base] = list(r["restrictions"])
 
     rewards = _parse_rewards_section(md_text)
+    # Normalize a reward model: cash when the policy lists $ figures, otherwise a
+    # default severity->points model (VDP-style programs with no bounty table).
+    if rewards.get("currency_amounts_found"):
+        rewards["reward_model"] = "cash"
+    else:
+        rewards["reward_model"] = "points"
+        rewards["default_points"] = {"critical": 40, "high": 20, "medium": 10, "low": 5}
 
     has_safe_harbor = bool(
         re.search(r"^#{1,4}\s*safe\s*harbor\b", md_text, re.IGNORECASE | re.MULTILINE)
@@ -1068,3 +1075,84 @@ def materialize_run_manifests(
         write_model_atomic(domains_input_path(run_dir), domains_manifest)
 
     return scope_snap, domains_manifest
+
+
+# -----------------------------------------------------------------------------
+# Program library — a reusable per-program profile under runs/<slug>/ that
+# `--scope <policy.md>` writes and `--program <name>` re-runs by name.
+# -----------------------------------------------------------------------------
+
+def _write_text_atomic(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def derive_domains_from_program(program: dict) -> list[str]:
+    """Build the run's domain list (wildcards + literals, one token each) from a
+    parsed program's in_scope_hosts, falling back to the in_scope table rows."""
+    hosts: list[str] = []
+    for tok in (program.get("in_scope_hosts") or []):
+        base, is_wc, _ = normalize_host_token(str(tok))
+        if is_valid_hostname(base):
+            hosts.append(f"*.{base}" if is_wc else base)
+    if not hosts:
+        for row in program.get("in_scope", []):
+            if isinstance(row, dict) and _is_network_scope_row(row):
+                base, is_wc, _ = normalize_host_token(str(row.get("asset") or ""))
+                if is_valid_hostname(base):
+                    hosts.append(f"*.{base}" if is_wc else base)
+    seen: set[str] = set()
+    out: list[str] = []
+    for h in hosts:
+        if h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out
+
+
+def program_profile_path(runs_dir: Path | str, slug: str) -> Path:
+    """Canonical saved-profile path: runs/<slug>/program.json."""
+    return Path(runs_dir).expanduser() / slugify(slug) / "program.json"
+
+
+def program_domains_path(runs_dir: Path | str, slug: str) -> Path:
+    """Derived domains list path: runs/<slug>/domains.txt."""
+    return Path(runs_dir).expanduser() / slugify(slug) / "domains.txt"
+
+
+def save_program_profile(program: dict, runs_dir: Path | str, slug: str) -> tuple[Path, Path]:
+    """Persist a parsed program as a reusable profile under runs/<slug>/.
+    Writes program.json (the reviewable scope) + domains.txt (derived targets).
+    Returns (program_json_path, domains_txt_path)."""
+    base = Path(runs_dir).expanduser() / slugify(slug)
+    base.mkdir(parents=True, exist_ok=True)
+    prog_path = _write_json_atomic(base / "program.json", program)
+    domains = derive_domains_from_program(program)
+    domains_path = _write_text_atomic(base / "domains.txt",
+                                      "\n".join(domains) + ("\n" if domains else ""))
+    return prog_path, domains_path
+
+
+def load_program_profile(runs_dir: Path | str, slug: str) -> Optional[dict]:
+    """Load a saved program profile (runs/<slug>/program.json), or None."""
+    p = program_profile_path(runs_dir, slug)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
