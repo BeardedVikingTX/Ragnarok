@@ -55,7 +55,7 @@ for every confirmed finding.
 
 ## ⚡ The Pipeline
 <div align="center">
-<img src="images/raganarok_pipeline_flow.png" alt="Ragnarök — Valhalla Security Labs" width="100%" />
+<img src="images/ragnarok_pipeline_flow.png" alt="Ragnarök — Pipeline Flow Chart" width="100%" />
 </div>
 Ragnarök executes stages in **canonical order — always.** `--services` reorders
 nothing; type stages backwards, out of order, or partial, and the pipeline still runs
