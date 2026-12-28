@@ -1,60 +1,92 @@
 """
-Ragnarok — stages/stage03_nmap.py
+Ragnarök — stages/stage02_httpx.py
 Valhalla Security Labs
 
-Stage 3: Nmap port & service discovery with combined Stage 1 + Stage 2 target
-deduplication, strict scope/deny_cidrs enforcement, per-target result files,
-researcher HTTP script identification, and per-target Telegram notifications.
+Stage 2: Live host discovery — TRUE per-domain probing. Each in-scope host is
+probed individually (httpx one host at a time), enriched with OS / WAF / TLS /
+IP-geolocation, triaged by the cheap AI model, and written to its own
+beautifully structured per-domain artifact. A single per-stage Telegram summary
+is sent at the end.
 
-Input :  live_scope.json            (from Stage 2 — array of LiveHost)
-         full_scope.txt             (from Stage 1 — combined & deduped with Stage 2)
-         httpx/ip_addresses.json    (from Stage 2 — resolved IP inventory)
+Input :  full_scope.txt             (from Stage 1 — one host per line)
          run_dir/scope.json         (optional — enforced in/out-of-scope policy)
 
-Output:  nmap/targets_domains.txt         (deduped in-scope domains & subdomains)
-         nmap/targets_ips.txt             (deduped guard-checked IPs)
-         nmap/targets_combined.json       (combined target manifest & mappings)
-         nmap/<target>_results.txt        (human-readable per-target Nmap output)
-         nmap/<target>.json               (structured NmapResult per target)
-         nmap/<target>.xml                (raw Nmap XML per target)
-         nmap_result.json                 (stage provenance / audit trail)
+Output:  httpx/<domain>.json        (rich per-domain report: status, server, OS,
+                                      WAF, tech, TLS, IPs, geo, AI triage)
+         live_scope.json            (LiveHost[] — the contract for Stages 3-12)
+         httpx/output.json          (aggregate live-host report + eval score)
+         httpx/dud_output.json       (unreachable / non-live hosts + CNAMEs)
+         httpx/ip_addresses.json     (IP -> domains, services, ASN, CDN, geo)
+         live_scope_result.json      (stage provenance / audit trail)
+         intel/<domain>.json         (AI memory bank, via lib/ai)
 
-Scan tiers (config-gated, authorized service inventory only):
-  Tier 1 (default): top-1000 TCP ports, -sV -sC, profile-aware timing.
-  Tier 2 (opt-in):  all 65,535 TCP ports, polite timing (-T2) + scan delay.
+Resilience (fail-safe chain, per host):
+  1. httpx-toolkit (full telemetry)  →  2. curl -sSIL fallback (liveness/status/
+     server/redirect) when httpx is missing or errors.
+  Transient failures are retried by the runner; scope + deny_cidr rails apply to
+  every probe and every post-redirect final host.
 
-Note on Bug Bounty Headers:
-  TCP port probes operate at Layer 4 and do not carry HTTP headers. Whenever
-  Nmap runs HTTP NSE scripts, Ragnarok passes your configured User-Agent and
-  active BBP research header (e.g. X-HackerOne-Research) via --script-args
-  http.useragent so HTTP script traffic remains clearly attributed.
+Safety:
+  - Hosts matching scope.json's out_of_scope_hosts (or outside in_scope_hosts
+    when enforced) are dropped BEFORE probing.
+  - Hosts resolving into safety.deny_cidrs are blocked via Runner.guard_host().
+  - Off-scope 3xx redirects are flagged and never promoted to live_scope.json.
 """
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Optional
 
-from lib import notifier
-from lib.normalize import is_ip, normalize_domain, url_host
+from lib import ai, enrich, notifier
+from lib.normalize import is_ip, normalize_domain, normalize_url, url_host
 from lib.runner import Runner
-from lib.schema import ARTIFACTS, NmapPort, NmapResult, ScopeSnapshot, nmap_path, scope_policy_path
+from lib.schema import ARTIFACTS, LiveHost, ScopeSnapshot, scope_policy_path
+
+
+_EXTRA_TELEMETRY_FLAGS = (
+    "-status-code", "-title", "-tech-detect", "-web-server", "-cdn", "-cname",
+    "-ip", "-asn", "-tls-grab", "-favicon", "-content-length", "-content-type",
+    "-location", "-response-time", "-jarm", "-follow-redirects", "-probe",
+)
+
+_OS_HINTS = (
+    (re.compile(r"\bubuntu\b", re.I), "Linux (Ubuntu)"),
+    (re.compile(r"\bdebian\b", re.I), "Linux (Debian)"),
+    (re.compile(r"\bcentos\b|\brhel\b|\bred\s*hat\b|\bfedora\b|\balmalinux\b|\brocky\b", re.I), "Linux (RHEL/CentOS)"),
+    (re.compile(r"\balpine\b", re.I), "Linux (Alpine)"),
+    (re.compile(r"\blinux\b|\bunix\b", re.I), "Linux/Unix"),
+    (re.compile(r"\bwindows\b|\bwin32\b|\bwin64\b|\biis\b|\basp\.net\b", re.I), "Windows"),
+    (re.compile(r"\bfreebsd\b|\bopenbsd\b", re.I), "BSD"),
+)
+
+# WAF / CDN / firewall fingerprints inferred from CDN name, tech, and Server header.
+_WAF_HINTS = (
+    (re.compile(r"cloudflare", re.I), "Cloudflare"),
+    (re.compile(r"akamai", re.I), "Akamai"),
+    (re.compile(r"sucuri", re.I), "Sucuri"),
+    (re.compile(r"incapsula|imperva", re.I), "Imperva/Incapsula"),
+    (re.compile(r"fastly", re.I), "Fastly"),
+    (re.compile(r"aws.?waf|awselb|cloudfront", re.I), "AWS (CloudFront/WAF)"),
+    (re.compile(r"\bbarracuda\b", re.I), "Barracuda"),
+    (re.compile(r"\bf5\b|big-?ip", re.I), "F5 BIG-IP"),
+    (re.compile(r"\bfortiweb\b|fortinet", re.I), "Fortinet"),
+    (re.compile(r"\bazion\b", re.I), "Azion"),
+    (re.compile(r"\bwpengine\b", re.I), "WP Engine"),
+)
 
 
 # -----------------------------------------------------------------------------
-# Atomic file & naming helpers
+# Atomic file & coercion helpers
 # -----------------------------------------------------------------------------
 
-def _safe_target_filename(target: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._\-]+", "_", (target or "").strip().lower()).strip("._")
-    return cleaned or "unknown"
+def _safe_token(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._\-]+", "_", (s or "").strip().lower()).strip("._") or "unknown"
 
 
 def _write_text_atomic(path: Path, content: str) -> Path:
@@ -76,11 +108,58 @@ def _write_text_atomic(path: Path, content: str) -> Path:
 
 
 def _write_json_atomic(path: Path, data: Any) -> Path:
-    return _write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+    return _write_text_atomic(path, json.dumps(data, indent=2, default=str) + "\n")
+
+
+def _first(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return str(value[0]) if value else None
+    return str(value)
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(x) for x in value if x not in (None, "")]
+    s = str(value).strip()
+    return [s] if s else []
+
+
+def _cdn_from_record(rec: dict) -> tuple[Optional[str], Optional[str]]:
+    cdn_name = rec.get("cdn_name")
+    cdn_type = rec.get("cdn_type")
+    if cdn_name:
+        return str(cdn_name), (str(cdn_type) if cdn_type else None)
+    if rec.get("cdn") is True:
+        return "unknown", (str(cdn_type) if cdn_type else None)
+    return None, None
+
+
+def _infer_os(webserver: Optional[str], tech: list[str]) -> Optional[str]:
+    haystack = " ".join([webserver or "", *tech])
+    if not haystack.strip():
+        return None
+    for rx, label in _OS_HINTS:
+        if rx.search(haystack):
+            return label
+    return None
+
+
+def _infer_waf(cdn_name: Optional[str], tech: list[str], webserver: Optional[str]) -> Optional[str]:
+    haystack = " ".join([cdn_name or "", webserver or "", *tech])
+    if not haystack.strip():
+        return None
+    for rx, label in _WAF_HINTS:
+        if rx.search(haystack):
+            return label
+    return None
 
 
 # -----------------------------------------------------------------------------
-# Scope & IP safety helpers
+# Scope policy helpers (mirror Stage 1)
 # -----------------------------------------------------------------------------
 
 def _load_scope_snapshot(run_dir: Path) -> Optional[ScopeSnapshot]:
@@ -111,7 +190,7 @@ def _host_matches_any(host: str, rules: list[str]) -> bool:
     return False
 
 
-def _is_domain_allowed(host: str, scope_snap: Optional[ScopeSnapshot]) -> tuple[bool, str]:
+def _is_host_allowed_by_scope(host: str, scope_snap: Optional[ScopeSnapshot]) -> tuple[bool, str]:
     if not scope_snap:
         return True, "ok"
     oos = scope_snap.out_of_scope_hosts or []
@@ -123,495 +202,367 @@ def _is_domain_allowed(host: str, scope_snap: Optional[ScopeSnapshot]) -> tuple[
     return True, "ok"
 
 
-def _is_ip_allowed(
-    ip_str: str,
-    associated_hosts: list[str],
-    scope_snap: Optional[ScopeSnapshot],
-    runner: Runner,
-) -> tuple[bool, str]:
-    """
-    Validate an IP target:
-      1. Must NOT fall inside any configured deny_cidr (private/loopback/link-local).
-      2. When scope.json is enforced, must either be explicitly listed in
-         in_scope_hosts OR resolve from at least one in-scope domain.
-    """
-    try:
-        ip_obj = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False, "invalid_ip"
-
-    for net in getattr(runner, "deny_networks", []) or []:
-        if ip_obj in net:
-            return False, f"{ip_str} in denied {net}"
-
-    if scope_snap and scope_snap.enforced:
-        if scope_snap.out_of_scope_hosts and ip_str in scope_snap.out_of_scope_hosts:
-            return False, "explicitly_out_of_scope"
-        if scope_snap.in_scope_hosts and ip_str in scope_snap.in_scope_hosts:
-            return True, "ok"
-        if associated_hosts and any(_is_domain_allowed(h, scope_snap)[0] for h in associated_hosts):
-            return True, "ok"
-        return False, "ip_not_linked_to_in_scope_host"
-
-    return True, "ok"
-
-
 # -----------------------------------------------------------------------------
-# XML -> NmapResult via nmap2json (with stdlib XML fallback)
+# httpx JSON -> enriched LiveHost & Dud adapters
 # -----------------------------------------------------------------------------
 
-def _as_opt_str(val: Any) -> Optional[str]:
-    if val is None:
+def _extract_asn(rec: dict) -> Optional[dict[str, Any]]:
+    asn = rec.get("asn")
+    if not isinstance(asn, dict):
         return None
-    if isinstance(val, str):
-        s = val.strip()
-        return s or None
-    if isinstance(val, (int, float)):
-        return str(val)
-    return None
+    cleaned = {
+        "as_number": asn.get("as_number"),
+        "as_name": asn.get("as_name"),
+        "as_country": asn.get("as_country"),
+        "as_range": _as_list(asn.get("as_range")),
+    }
+    return cleaned if any(v for v in cleaned.values()) else None
 
 
-def _xml_to_nmap_result(
-    xml_path: Path,
-    target: str,
-    ip: str,
-) -> Optional[NmapResult]:
+def _httpx_to_livehost(rec: dict) -> Optional[LiveHost]:
+    """Map a raw httpx -json record into an enriched LiveHost."""
+    if not isinstance(rec, dict):
+        return None
+    raw_url = rec.get("url") or rec.get("input")
+    if not raw_url:
+        return None
+    url = normalize_url(str(raw_url))
+
+    host_ip = rec.get("host_ip")
+    if not host_ip:
+        maybe_host = rec.get("host")
+        if maybe_host and is_ip(str(maybe_host)):
+            host_ip = str(maybe_host)
+    if not host_ip:
+        a_recs = _as_list(rec.get("a"))
+        if a_recs:
+            host_ip = a_recs[0]
+    if host_ip:
+        host_ip = _first(host_ip)
+
+    tls = rec.get("tls") if isinstance(rec.get("tls"), dict) else {}
+    tls_subject = tls.get("subject_cn") or tls.get("subject_dn")
+    tls_issuer = tls.get("issuer_cn") or tls.get("issuer_dn")
+    tls_expiry = tls.get("not_after") or tls.get("expire") or tls.get("expiration")
+    tls_sans = _as_list(tls.get("subject_an"))
+
+    fav = rec.get("favicon")
+    favicon_hash: Optional[str] = None
+    if isinstance(fav, dict):
+        favicon_hash = str(fav.get("hash")) if fav.get("hash") is not None else None
+    elif fav is not None:
+        favicon_hash = str(fav)
+
+    status = rec.get("status_code")
     try:
-        from nmap2json import nmap_file_to_json
-    except ImportError:
-        return _xml_to_nmap_result_fallback(xml_path, target, ip)
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+
+    cdn_name, cdn_type = _cdn_from_record(rec)
+    tech = _as_list(rec.get("tech"))
+    webserver = rec.get("webserver")
+    asn = _extract_asn(rec)
+    hashes = rec.get("hash") if isinstance(rec.get("hash"), dict) else {}
+
+    raw_host = rec.get("host")
+    hostname = (str(raw_host).strip().lower()
+                if raw_host and not is_ip(str(raw_host)) else url_host(url))
 
     try:
-        hosts = nmap_file_to_json(str(xml_path), wipe_notopen=True)
-    except Exception:
-        return _xml_to_nmap_result_fallback(xml_path, target, ip)
-
-    if not hosts:
-        return NmapResult(host=target, ip=ip, ports=[], raw_xml_path=str(xml_path))
-
-    try:
-        h = hosts[0] if isinstance(hosts, list) else hosts
-        if not isinstance(h, dict):
-            return _xml_to_nmap_result_fallback(xml_path, target, ip)
-
-        raw_ports = h.get("ports") or []
-        if isinstance(raw_ports, dict):
-            raw_ports = raw_ports.get("port") or [raw_ports]
-        if isinstance(raw_ports, dict):
-            raw_ports = [raw_ports]
-
-        ports: list[NmapPort] = []
-
-        for p in raw_ports:
-            if not isinstance(p, dict):
-                continue
-
-            # Normalize scripts (list of dicts, single {id, output} dict, or {id: output} map)
-            raw_scripts = p.get("scripts") or p.get("script") or {}
-            scripts: dict[str, str] = {}
-            if isinstance(raw_scripts, list):
-                for s in raw_scripts:
-                    if isinstance(s, dict):
-                        sid = s.get("id") or s.get("name") or "unknown"
-                        scripts[str(sid)] = str(s.get("output", ""))
-            elif isinstance(raw_scripts, dict):
-                if "id" in raw_scripts and "output" in raw_scripts:
-                    scripts[str(raw_scripts.get("id") or "unknown")] = str(raw_scripts.get("output", ""))
-                else:
-                    for k, v in raw_scripts.items():
-                        scripts[str(k)] = str(v)
-
-            try:
-                port_num = int(p.get("port") or p.get("portid") or 0)
-            except (TypeError, ValueError):
-                continue
-
-            # Normalize state (may be string "open" or dict {"state": "open", ...})
-            raw_state = p.get("state", "unknown")
-            if isinstance(raw_state, dict):
-                state_str = str(raw_state.get("state") or "unknown")
-            else:
-                state_str = str(raw_state or "unknown")
-
-            # Normalize service (nmap2json often returns a nested dict with name/product/version/tunnel)
-            raw_svc = p.get("service")
-            svc_name: Optional[str] = None
-            product: Optional[str] = _as_opt_str(p.get("product"))
-            version: Optional[str] = _as_opt_str(p.get("version"))
-            extra_info: Optional[str] = _as_opt_str(p.get("extrainfo") or p.get("extra_info"))
-
-            if isinstance(raw_svc, dict):
-                svc_name = _as_opt_str(raw_svc.get("name") or raw_svc.get("service"))
-                tunnel = _as_opt_str(raw_svc.get("tunnel"))
-                if svc_name and tunnel and tunnel == "ssl" and svc_name == "http":
-                    svc_name = "https"
-                product = product or _as_opt_str(raw_svc.get("product"))
-                version = version or _as_opt_str(raw_svc.get("version"))
-                extra_info = extra_info or _as_opt_str(raw_svc.get("extrainfo") or raw_svc.get("extra_info"))
-            else:
-                svc_name = _as_opt_str(raw_svc)
-
-            ports.append(
-                NmapPort(
-                    port=port_num,
-                    protocol=str(p.get("protocol", "tcp")),
-                    state=state_str,
-                    service=svc_name,
-                    product=product,
-                    version=version,
-                    extra_info=extra_info,
-                    scripts=scripts,
-                )
-            )
-
-        os_matches: list[str] = []
-        raw_os = h.get("os") or h.get("osmatch") or []
-        if isinstance(raw_os, list):
-            for o in raw_os:
-                if isinstance(o, dict):
-                    name = o.get("name") or o.get("os") or ""
-                    if name:
-                        os_matches.append(str(name))
-                elif isinstance(o, str) and o:
-                    os_matches.append(o)
-        elif isinstance(raw_os, str) and raw_os:
-            os_matches.append(raw_os)
-
-        hostname = _as_opt_str(h.get("hostname"))
-        if not hostname:
-            raw_hn = h.get("hostnames")
-            if isinstance(raw_hn, str):
-                hostname = _as_opt_str(raw_hn)
-            elif isinstance(raw_hn, list) and raw_hn:
-                first_hn = raw_hn[0]
-                if isinstance(first_hn, dict):
-                    hostname = _as_opt_str(first_hn.get("name"))
-                else:
-                    hostname = _as_opt_str(first_hn)
-
-        return NmapResult(
-            host=target,
-            ip=ip,
-            hostname=hostname,
-            os_matches=os_matches,
-            ports=ports,
-            raw_xml_path=str(xml_path),
+        return LiveHost(
+            url=url, status_code=status, title=rec.get("title"),
+            final_url=normalize_url(str(rec["url"])) if rec.get("url") else None,
+            input=rec.get("input"), host=hostname,
+            port=str(rec.get("port")) if rec.get("port") is not None else None,
+            scheme=rec.get("scheme"), webserver=webserver,
+            content_length=rec.get("content_length"), content_type=rec.get("content_type"),
+            location=rec.get("location"), tech=tech,
+            cdn_name=cdn_name, cdn_type=cdn_type, cname=_as_list(rec.get("cname")),
+            host_ip=host_ip, tls_subject_cn=tls_subject, tls_issuer=tls_issuer,
+            tls_expiry=str(tls_expiry) if tls_expiry else None, favicon_hash=favicon_hash,
+            a_records=_as_list(rec.get("a")), aaaa_records=_as_list(rec.get("aaaa")),
+            asn=asn, inferred_os=_infer_os(webserver, tech),
+            inferred_waf=_infer_waf(cdn_name, tech, webserver),
+            response_time=rec.get("time"), method=rec.get("method"), jarm=rec.get("jarm"),
+            tls_version=tls.get("tls_version"), tls_cipher=tls.get("cipher"), tls_sans=tls_sans,
+            body_sha256=hashes.get("body_sha256"),
+            chain_status_codes=rec.get("chain_status_codes") or [],
         )
-    except Exception:
-        return _xml_to_nmap_result_fallback(xml_path, target, ip)
-
-
-def _xml_to_nmap_result_fallback(
-    xml_path: Path,
-    target: str,
-    ip: str,
-) -> Optional[NmapResult]:
-    """Stdlib XML parser fallback when nmap2json is not installed."""
-    try:
-        tree = ET.parse(str(xml_path))
     except Exception:
         return None
 
-    root = tree.getroot()
-    ports: list[NmapPort] = []
 
-    for port_el in root.iter("port"):
-        try:
-            port_num = int(port_el.get("portid", "0"))
-        except ValueError:
-            continue
-        state_el = port_el.find("state")
-        state = state_el.get("state", "unknown") if state_el is not None else "unknown"
-        svc_el = port_el.find("service")
-        service = product = version = extra_info = None
-        if svc_el is not None:
-            service = svc_el.get("name")
-            product = svc_el.get("product")
-            version = svc_el.get("version")
-            extra_info = svc_el.get("extrainfo")
-
-        scripts: dict[str, str] = {}
-        for sc in port_el.findall("script"):
-            sid = sc.get("id")
-            if sid:
-                scripts[sid] = sc.get("output", "")
-
-        ports.append(
-            NmapPort(
-                port=port_num,
-                protocol=port_el.get("protocol", "tcp"),
-                state=state,
-                service=service,
-                product=product,
-                version=version,
-                extra_info=extra_info,
-                scripts=scripts,
-            )
-        )
-
-    return NmapResult(
-        host=target,
-        ip=ip,
-        ports=ports,
-        raw_xml_path=str(xml_path),
-    )
-
-
-# -----------------------------------------------------------------------------
-# Scan command builders (authorized, non-evasive, BBP-attributed)
-# -----------------------------------------------------------------------------
-
-def _select_scan_type(cfg: dict) -> str:
-    """Use -sS when running as root; otherwise cleanly fall back to -sT."""
-    nmap_cfg = cfg.get("nmap", {}) or {}
-    fallback = str(nmap_cfg.get("privilege_fallback_scan_type", "-sT"))
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return "-sS"
-    return fallback
-
-
-def _build_nse_script_args(cfg: dict) -> Optional[str]:
-    """
-    Build --script-args for Nmap HTTP NSE scripts carrying the configured
-    User-Agent and active BBP research header identifier.
-    """
-    headers = (cfg.get("http", {}) or {}).get("headers", {}) or {}
-    ua = str(headers.get("User-Agent") or "Ragnarok/1.0").strip()
-
-    bbp_tags = [
-        f"{k}: {v}"
-        for k, v in headers.items()
-        if k.lower() != "user-agent" and v
-    ]
-    if bbp_tags:
-        ua = f"{ua} ({'; '.join(bbp_tags)})"
-
-    safe_ua = ua.replace(",", " ").replace('"', "").replace("'", "")
-    return f"http.useragent={safe_ua}" if safe_ua else None
-
-
-def _resolve_timing(cfg: dict, tier_key: str, default: str) -> str:
-    profile_cfg = cfg.get("profile", {}) or {}
-    active = profile_cfg.get("active", "balanced")
-    prof_timing = (profile_cfg.get(active) or {}).get("nmap_timing")
-    if tier_key == "tier1" and prof_timing:
-        return str(prof_timing)
-    tier_cfg = (cfg.get("nmap", {}) or {}).get(tier_key, {}) or {}
-    return str(tier_cfg.get("timing") or (cfg.get("rate", {}) or {}).get("nmap_timing") or default)
-
-
-def _build_tier1_cmd(target: str, xml_out: Path, txt_out: Path, cfg: dict) -> list[str]:
-    """Tier 1: top-1000 TCP ports, service/version detection, safe NSE scripts."""
-    nmap_cfg = cfg.get("nmap", {}) or {}
-    tier1 = nmap_cfg.get("tier1", {}) or {}
-    timing = _resolve_timing(cfg, "tier1", "T4")
-    max_retries = str(tier1.get("max_retries", (cfg.get("rate", {}) or {}).get("nmap_max_retries", 2)))
-    top_ports = str(tier1.get("top_ports", 1000))
-    scripts = tier1.get("scripts") or ["http-waf-detect", "http-waf-fingerprint", "http-methods", "ssl-cert"]
-
-    cmd = [
-        cfg["tools"]["nmap"],
-        "-Pn",
-        _select_scan_type(cfg),
-        "-sV",
-        "-sC",
-        "--top-ports", top_ports,
-        "--open",
-        f"-{timing}" if not timing.startswith("-") else timing,
-        "--max-retries", max_retries,
-        "-oX", str(xml_out),
-        "-oN", str(txt_out),
-        "--script", ",".join(scripts),
-    ]
-    script_args = _build_nse_script_args(cfg)
-    if script_args:
-        cmd.extend(["--script-args", script_args])
-    cmd.append(target)
-    return cmd
-
-
-def _build_tier2_cmd(target: str, xml_out: Path, txt_out: Path, cfg: dict) -> list[str]:
-    """Tier 2: opt-in full 65,535 TCP port inventory with polite timing."""
-    nmap_cfg = cfg.get("nmap", {}) or {}
-    tier1 = nmap_cfg.get("tier1", {}) or {}
-    tier2 = nmap_cfg.get("tier2", {}) or {}
-    timing = _resolve_timing(cfg, "tier2", "T2")
-    scan_delay = str(tier2.get("scan_delay", "200ms"))
-    max_retries = str(tier2.get("max_retries", 1))
-    scripts = tier1.get("scripts") or ["http-waf-detect", "http-waf-fingerprint", "http-methods", "ssl-cert"]
-
-    cmd = [
-        cfg["tools"]["nmap"],
-        "-Pn",
-        _select_scan_type(cfg),
-        "-sV",
-        "-sC",
-        "-p-",
-        "--open",
-        f"-{timing}" if not timing.startswith("-") else timing,
-        "--scan-delay", scan_delay,
-        "--max-retries", max_retries,
-        "-oX", str(xml_out),
-        "-oN", str(txt_out),
-        "--script", ",".join(scripts),
-    ]
-    script_args = _build_nse_script_args(cfg)
-    if script_args:
-        cmd.extend(["--script-args", script_args])
-    cmd.append(target)
-    return cmd
-
-
-# -----------------------------------------------------------------------------
-# Target aggregation (Stage 1 + Stage 2 domains/subdomains + Stage 2 IPs)
-# -----------------------------------------------------------------------------
-
-def _collect_targets(
-    run_dir: Path,
-    live_scope_path: Path,
-    scope_snap: Optional[ScopeSnapshot],
-    runner: Runner,
-) -> dict[str, Any]:
-    """
-    Combine & deduplicate domains/subdomains from Stage 1 (full_scope.txt)
-    and Stage 2 (live_scope.json), plus unique IPs from Stage 2
-    (live_scope.json + httpx/ip_addresses.json).
-    Filters every target against scope.json and deny_cidrs.
-    """
-    raw_domains: list[str] = []
-    raw_ips: list[str] = []
-    ip_to_hosts: dict[str, list[str]] = {}
-    host_to_ip: dict[str, str] = {}
-
-    # 1. Stage 1 full_scope.txt
-    full_scope_path = run_dir / ARTIFACTS["full_scope"]
-    if full_scope_path.exists():
-        for line in full_scope_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            h = normalize_domain(line)
-            if h and not line.strip().startswith("#"):
-                raw_domains.append(h)
-
-    # 2. Stage 2 live_scope.json
-    if live_scope_path.exists():
-        live_hosts = json.loads(live_scope_path.read_text(encoding="utf-8"))
-        for lh in live_hosts if isinstance(live_hosts, list) else []:
-            hostname = normalize_domain(str(lh.get("host") or url_host(lh.get("url", "")) or ""))
-            ip = str(lh.get("host_ip") or lh.get("ip") or "").strip()
-            if hostname and not is_ip(hostname):
-                raw_domains.append(hostname)
-            if ip and is_ip(ip):
-                raw_ips.append(ip)
-                if hostname:
-                    ip_to_hosts.setdefault(ip, [])
-                    if hostname not in ip_to_hosts[ip]:
-                        ip_to_hosts[ip].append(hostname)
-                    host_to_ip[hostname] = ip
-
-    # 3. Stage 2 httpx/ip_addresses.json (if present)
-    ip_inv_path = run_dir / "httpx" / "ip_addresses.json"
-    if ip_inv_path.exists():
-        try:
-            inv = json.loads(ip_inv_path.read_text(encoding="utf-8"))
-            for item in inv.get("ip_addresses") or []:
-                ip = str(item.get("ip") or "").strip()
-                if ip and is_ip(ip):
-                    raw_ips.append(ip)
-                    for d in item.get("domains") or []:
-                        dn = normalize_domain(str(d))
-                        if dn:
-                            ip_to_hosts.setdefault(ip, [])
-                            if dn not in ip_to_hosts[ip]:
-                                ip_to_hosts[ip].append(dn)
-                            host_to_ip.setdefault(dn, ip)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    # Dedupe & filter domains against scope.json + deny_cidrs
-    domains: list[str] = []
-    seen_domains: set[str] = set()
-    blocked: list[dict[str, str]] = []
-
-    for d in raw_domains:
-        if d in seen_domains:
-            continue
-        seen_domains.add(d)
-        ok_scope, scope_reason = _is_domain_allowed(d, scope_snap)
-        if not ok_scope:
-            blocked.append({"target": d, "type": "domain", "reason": scope_reason})
-            runner.log_event("nmap", d, "denied", reason=scope_reason)
-            continue
-        safe, guard_reason = runner.guard_host(d)
-        if not safe:
-            blocked.append({"target": d, "type": "domain", "reason": guard_reason})
-            runner.log_event("nmap", d, "denied", reason=guard_reason)
-            continue
-        domains.append(d)
-
-    # Dedupe & filter IPs against deny_cidrs + linked in-scope domains
-    ips: list[str] = []
-    seen_ips: set[str] = set()
-    for ip in raw_ips:
-        if ip in seen_ips:
-            continue
-        seen_ips.add(ip)
-        ok_ip, ip_reason = _is_ip_allowed(ip, ip_to_hosts.get(ip, []), scope_snap, runner)
-        if not ok_ip:
-            blocked.append({"target": ip, "type": "ip", "reason": ip_reason})
-            runner.log_event("nmap", ip, "denied", reason=ip_reason)
-            continue
-        ips.append(ip)
-
-    domains.sort()
-    ips.sort()
+def _build_dud_record(*, host: str, reason: str, rec: Optional[dict] = None,
+                      lh: Optional[LiveHost] = None) -> dict[str, Any]:
+    rec = rec or {}
+    cnames = (lh.cname if lh else None) or _as_list(rec.get("cname"))
+    a_recs = _as_list(rec.get("a"))
+    host_ip = (lh.host_ip if lh else None) or rec.get("host_ip") or (a_recs[0] if a_recs else None)
+    cdn_name, cdn_type = _cdn_from_record(rec)
     return {
-        "domains": domains,
-        "ips": ips,
-        "ip_to_hosts": ip_to_hosts,
-        "host_to_ip": host_to_ip,
-        "blocked": blocked,
+        "host": normalize_domain(host),
+        "url": (lh.url if lh else rec.get("url") or rec.get("input") or ""),
+        "status_code": lh.status_code if lh else rec.get("status_code"),
+        "reason": reason, "failed": bool(rec.get("failed", False)), "error": rec.get("error"),
+        "cname": cnames, "has_cname": bool(cnames), "a_records": a_recs,
+        "aaaa_records": _as_list(rec.get("aaaa")), "host_ip": _first(host_ip),
+        "cdn_name": cdn_name, "cdn_type": cdn_type,
+        "webserver": lh.webserver if lh else rec.get("webserver"),
+        "title": lh.title if lh else rec.get("title"), "asn": _extract_asn(rec),
+        "recorded_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
 
 
 # -----------------------------------------------------------------------------
-# Per-target Telegram notification
+# Per-host probing: httpx (primary) → curl (fail-safe)
 # -----------------------------------------------------------------------------
 
-def format_nmap_target_telegram(
-    *,
-    program_name: str,
-    target: str,
-    target_type: str,
-    nmap_res: NmapResult,
-    tier_label: str,
-    duration_s: float,
-    index: int,
-    total: int,
-) -> str:
-    esc = notifier.escape_html
-    open_ports = nmap_res.open_ports
+def _probe_host_httpx(runner: Runner, host: str, cfg: dict, raw_out: Path,
+                      per_host_timeout: int) -> tuple[Any, list[dict]]:
+    """Run httpx against a single host. Returns (RunResult, [raw records])."""
+    httpx_cfg = cfg.get("httpx", {}) or {}
+    http_cfg = cfg.get("http", {}) or {}
+    connect_timeout = int(http_cfg.get("connect_timeout_seconds", 10))
+    max_redirects = int(http_cfg.get("max_redirects", 5))
 
-    lines = [
-        f"⚔️ <b>RAGNAROK // NMAP [{index}/{total}]</b>",
-        f"<b>{esc(program_name)}</b>",
-        f"<code>{esc(target)}</code> <i>({target_type} • {tier_label} • {duration_s:.1f}s)</i>",
-        "",
-        f"<b>Open Ports ({len(open_ports)}):</b>",
-    ]
-    if open_ports:
-        for p in open_ports[:30]:
-            svc_parts = [p.service or "unknown"]
-            if p.product:
-                svc_parts.append(p.product)
-            if p.version:
-                svc_parts.append(p.version)
-            lines.append(f"  • <code>{p.port}/{p.protocol}</code>  {esc(' '.join(svc_parts))}")
-        if len(open_ports) > 30:
-            lines.append(
-                f"  <i>... +{len(open_ports) - 30} more in nmap/{esc(_safe_target_filename(target))}_results.txt</i>"
+    flags = list(httpx_cfg.get("flags", []) or [])
+    for f in _EXTRA_TELEMETRY_FLAGS:
+        if f not in flags:
+            flags.append(f)
+
+    host_file = raw_out.parent / f".{_safe_token(host)}_target.txt"
+    _write_text_atomic(host_file, host + "\n")
+
+    cmd = [cfg["tools"]["httpx"], "-l", str(host_file), "-json", "-o", str(raw_out),
+           *flags, "-timeout", str(connect_timeout), "-maxr", str(max_redirects)]
+    # Consistent UA + configured headers + active BBP research header (via runner).
+    if httpx_cfg.get("inject_bbp_header", True):
+        cmd += runner.header_cli_args(host)
+
+    res = runner.run("httpx", host, cmd, timeout=per_host_timeout, safe_check=False)
+    records: list[dict] = []
+    if raw_out.exists():
+        for line in raw_out.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return res, records
+
+
+_CURL_STATUS_RE = re.compile(r"^HTTP/[\d.]+\s+(\d{3})", re.I | re.M)
+_CURL_SERVER_RE = re.compile(r"^Server:\s*(.+)$", re.I | re.M)
+_CURL_LOCATION_RE = re.compile(r"^Location:\s*(.+)$", re.I | re.M)
+
+
+def _probe_host_curl(runner: Runner, host: str, cfg: dict, timeout: int) -> Optional[LiveHost]:
+    """Fail-safe: when httpx is unavailable, use curl -sSIL to establish liveness,
+    status, Server header, and final redirect. Produces a minimal LiveHost."""
+    live_codes = set((cfg.get("httpx", {}) or {}).get("live_status_codes", []) or [])
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{host}/"
+        cmd = ["curl", "-sS", "-I", "-L", "--max-time", str(min(timeout, 60)),
+               *runner.header_cli_args(host, flag="-H"), url]
+        res = runner.run("httpx", host, cmd, timeout=timeout, safe_check=False)
+        if not res.ok or not res.stdout:
+            continue
+        statuses = _CURL_STATUS_RE.findall(res.stdout)
+        if not statuses:
+            continue
+        final_status = int(statuses[-1])
+        if live_codes and final_status not in live_codes:
+            continue
+        server_m = _CURL_SERVER_RE.findall(res.stdout)
+        loc_m = _CURL_LOCATION_RE.findall(res.stdout)
+        server = server_m[-1].strip() if server_m else None
+        final_url = normalize_url((loc_m[-1].strip() if loc_m else url))
+        try:
+            return LiveHost(
+                url=normalize_url(url), status_code=final_status, final_url=final_url,
+                input=host, host=host, scheme=scheme, webserver=server,
+                inferred_os=_infer_os(server, []), inferred_waf=_infer_waf(None, [], server),
+                discovered_by="curl_fallback",
             )
-    else:
-        lines.append("  • <i>No open ports detected</i>")
+        except Exception:
+            return None
+    return None
 
+
+# -----------------------------------------------------------------------------
+# IP inventory + evaluation score (unchanged shape; geo merged in later)
+# -----------------------------------------------------------------------------
+
+def _build_ip_inventory(live_hosts: list[LiveHost], duds: list[dict[str, Any]],
+                        geo_by_ip: dict[str, dict]) -> dict[str, Any]:
+    by_ip: dict[str, dict[str, Any]] = {}
+
+    def _ensure(ip: str) -> dict[str, Any]:
+        if ip not in by_ip:
+            by_ip[ip] = {"ip": ip, "is_cdn": False, "cdn_name": None, "asn": None,
+                         "geo": geo_by_ip.get(ip), "domains": [], "live_urls": [],
+                         "dud_domains": [], "ports": [], "services": [], "status_codes": []}
+        return by_ip[ip]
+
+    def _add(lst: list, val: Any) -> None:
+        if val is not None and val != "" and val not in lst:
+            lst.append(val)
+
+    for lh in live_hosts:
+        dumped = lh.model_dump()
+        ips: list[str] = []
+        if lh.host_ip and is_ip(lh.host_ip):
+            ips.append(lh.host_ip)
+        for ip in (dumped.get("a_records") or []) + (dumped.get("aaaa_records") or []):
+            if is_ip(ip) and ip not in ips:
+                ips.append(ip)
+        domain = lh.host or url_host(lh.url)
+        for ip in ips:
+            e = _ensure(ip)
+            _add(e["domains"], domain); _add(e["live_urls"], lh.url)
+            _add(e["ports"], lh.port); _add(e["status_codes"], lh.status_code)
+            if lh.webserver:
+                _add(e["services"], lh.webserver)
+            for t in lh.tech:
+                _add(e["services"], t)
+            if lh.cdn_name:
+                e["is_cdn"] = True
+                e["cdn_name"] = e["cdn_name"] or lh.cdn_name
+            if dumped.get("asn") and not e["asn"]:
+                e["asn"] = dumped["asn"]
+
+    for d in duds:
+        ips = []
+        if d.get("host_ip") and is_ip(str(d["host_ip"])):
+            ips.append(str(d["host_ip"]))
+        for ip in d.get("a_records") or []:
+            if is_ip(ip) and ip not in ips:
+                ips.append(ip)
+        for ip in ips:
+            e = _ensure(ip)
+            _add(e["dud_domains"], d.get("host"))
+            if d.get("cdn_name"):
+                e["is_cdn"] = True
+                e["cdn_name"] = e["cdn_name"] or d["cdn_name"]
+
+    ip_list = sorted(by_ip.values(), key=lambda x: (-len(x["domains"]), x["ip"]))
+    cdn_count = sum(1 for x in ip_list if x["is_cdn"])
+    return {
+        "summary": {"unique_ips": len(ip_list), "origin_ips": len(ip_list) - cdn_count,
+                    "cdn_ips": cdn_count, "shared_ips": sum(1 for x in ip_list if len(x["domains"]) > 1)},
+        "ip_addresses": ip_list,
+        "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+
+
+def _compute_evaluation_score(*, probed_count: int, live_hosts: list[LiveHost],
+                              ip_summary: dict[str, Any]) -> dict[str, Any]:
+    if probed_count <= 0 or not live_hosts:
+        return {"score": 0, "grade": "Cold", "breakdown": {}}
+    live_pts = round(min(1.0, len(live_hosts) / max(1, probed_count)) * 30)
+    tech_pts = min(20, len({t for lh in live_hosts for t in lh.tech}) * 2)
+    unique_ips = int(ip_summary.get("unique_ips", 0)) or 1
+    origin_pts = round((int(ip_summary.get("origin_ips", 0)) / unique_ips) * 20)
+    interesting = sum(1 for lh in live_hosts if lh.status_code in {200, 201, 401, 403})
+    interesting_pts = min(15, round((interesting / len(live_hosts)) * 15))
+    enriched = sum(1 for lh in live_hosts if (lh.title or lh.webserver or lh.tls_subject_cn or lh.host_ip))
+    telemetry_pts = min(15, round((enriched / len(live_hosts)) * 15))
+    total = max(0, min(100, live_pts + tech_pts + origin_pts + interesting_pts + telemetry_pts))
+    grade = ("Prime Target Surface" if total >= 80 else "Strong Surface" if total >= 60
+             else "Moderate Surface" if total >= 35 else "Thin Surface")
+    return {"score": total, "grade": grade,
+            "breakdown": {"live_ratio": live_pts, "tech_diversity": tech_pts,
+                          "origin_exposure": origin_pts, "interesting_responses": interesting_pts,
+                          "telemetry_coverage": telemetry_pts}}
+
+
+# -----------------------------------------------------------------------------
+# Per-domain artifact + AI facts
+# -----------------------------------------------------------------------------
+
+def _per_domain_report(lh: LiveHost, geo: Optional[dict], ai_verdict: Optional[dict]) -> dict:
+    d = lh.model_dump()
+    return {
+        "stage": "httpx", "host": lh.host, "url": lh.url, "final_url": lh.final_url,
+        "status_code": lh.status_code, "title": lh.title, "scheme": lh.scheme,
+        "webserver": lh.webserver, "server_os_guess": d.get("inferred_os"),
+        "waf_or_firewall": d.get("inferred_waf"), "tech": lh.tech,
+        "ip": lh.host_ip, "a_records": d.get("a_records"), "aaaa_records": d.get("aaaa_records"),
+        "cname": lh.cname, "cdn": {"name": lh.cdn_name, "type": lh.cdn_type},
+        "asn": d.get("asn"), "geo": geo,
+        "tls": {"subject_cn": lh.tls_subject_cn, "issuer": lh.tls_issuer,
+                "expiry": lh.tls_expiry, "version": d.get("tls_version"),
+                "cipher": d.get("tls_cipher"), "sans": d.get("tls_sans")},
+        "content_length": lh.content_length, "content_type": lh.content_type,
+        "response_time": d.get("response_time"), "favicon_hash": lh.favicon_hash,
+        "discovered_by": d.get("discovered_by", "httpx"),
+        "ai_triage": ai_verdict,
+        "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+
+
+def _ai_facts(lh: LiveHost, geo: Optional[dict]) -> dict:
+    d = lh.model_dump()
+    return {
+        "url": lh.url, "status": lh.status_code, "title": lh.title,
+        "server": lh.webserver, "os_guess": d.get("inferred_os"),
+        "waf": d.get("inferred_waf"), "tech": lh.tech[:12],
+        "ip": lh.host_ip, "geo": enrich.geo_summary(geo) if geo else None,
+        "cdn": lh.cdn_name, "cname": lh.cname[:5],
+        "tls_issuer": lh.tls_issuer, "content_type": lh.content_type,
+    }
+
+
+# -----------------------------------------------------------------------------
+# Per-stage Telegram summary
+# -----------------------------------------------------------------------------
+
+def _format_dispatch(*, run_dir: Path, scope_snap: Optional[ScopeSnapshot], program_name: str,
+                     probed: int, live_hosts: list[LiveHost], duds: list[dict], ip_summary: dict,
+                     eval_score: dict, blocked: int, duration_s: float,
+                     ai_intel: dict[str, str], fallback_used: int) -> str:
+    esc = notifier.escape_html
+    duds_cname = sum(1 for d in duds if d.get("has_cname"))
+    lines = [
+        "⚔️ <b>RAGNAROK // HTTPX RECON DISPATCH</b> ⚔️",
+        "<i>Valhalla Security Labs — Stage 02: Live Host Discovery</i>",
+        "",
+        f"🎯 <b>Operation:</b> <code>{esc(program_name)}</code>",
+        f"📂 <b>Run:</b> <code>{esc(run_dir.parent.name)}/{esc(run_dir.name)}</code>",
+        f"📡 <b>Probed:</b> {probed} hosts (per-domain)  •  ⏱ <b>{duration_s:.1f}s</b>",
+        "",
+        "<b>ᚺ SURFACE TELEMETRY</b>",
+        f"  🟢 <b>Live:</b> <b>{len(live_hosts)}</b> / {probed}"
+        + (f"  <i>({fallback_used} via curl fallback)</i>" if fallback_used else ""),
+        f"  ⚪ <b>Duds:</b> <b>{len(duds)}</b> <i>({duds_cname} with CNAMEs)</i>",
+        f"  🌐 <b>Unique IPs:</b> <b>{ip_summary['unique_ips']}</b> "
+        f"<i>({ip_summary['origin_ips']} origin • {ip_summary['cdn_ips']} CDN)</i>",
+        f"  🛡️ <b>OOS / Denied:</b> <b>{blocked}</b>",
+        f"  📊 <b>Surface Score:</b> <b>{eval_score['score']}/100</b> — <i>{esc(eval_score['grade'])}</i>",
+    ]
+    if live_hosts:
+        lines.append("")
+        lines.append(f"<b>🔥 LIVE TARGETS ({len(live_hosts)})</b>")
+        for lh in live_hosts[:15]:
+            extra = []
+            if lh.model_dump().get("inferred_waf"):
+                extra.append(lh.model_dump()["inferred_waf"])
+            if lh.tech:
+                extra.append(", ".join(lh.tech[:2]))
+            tail = f" [{esc(' | '.join(extra))}]" if extra else ""
+            lines.append(f"  • <code>{esc(lh.url)}</code> — <b>{lh.status_code}</b>{tail}")
+        if len(live_hosts) > 15:
+            lines.append(f"  <i>... +{len(live_hosts) - 15} more in httpx/output.json</i>")
+    if ai_intel:
+        lines.append("")
+        lines.append("<b>🤖 AI RECON INTEL</b>")
+        for host, note in list(ai_intel.items())[:8]:
+            lines.append(f"  • <code>{esc(host)}</code> — <i>{esc(note)}</i>")
+    lines.append("")
+    lines.append("ᚾ <i>Handing off live_scope.json to Stage 03 (Nmap) — Skál!</i>")
     return "\n".join(lines)
 
 
@@ -619,228 +570,195 @@ def format_nmap_target_telegram(
 # Stage entry point
 # -----------------------------------------------------------------------------
 
-def run_stage(
-    runner: Runner,
-    live_scope_path: Path,
-    run_dir: Path,
-    cfg: dict,
-    force: bool = False,
-    full_scan_hosts: Optional[list[str]] = None,
-) -> Path:
-    """
-    Run Stage 3. Returns path to nmap_result.json (provenance).
-
-    Combines & deduplicates in-scope domains/subdomains from Stage 1 + Stage 2
-    plus resolved IPs from Stage 2, scans each target sequentially, writes
-    per-target <target>_results.txt + <target>.json + <target>.xml under
-    <run_dir>/nmap/, and sends a Telegram update after each completed target.
-    """
+def run_stage(runner: Runner, full_scope_path: Path, run_dir: Path, cfg: dict,
+              force: bool = False) -> Path:
+    """Run Stage 2 (true per-domain probe). Returns live_scope.json path."""
     t0 = time.time()
     run_dir = Path(run_dir)
-    live_scope_path = Path(live_scope_path)
-    result_path = run_dir / "nmap_result.json"
-    nmap_dir = run_dir / ARTIFACTS["nmap_dir"]
-    nmap_dir.mkdir(parents=True, exist_ok=True)
+    full_scope_path = Path(full_scope_path)
+    httpx_dir = run_dir / "httpx"
+    httpx_dir.mkdir(parents=True, exist_ok=True)
 
-    if not live_scope_path.exists() and not (run_dir / ARTIFACTS["full_scope"]).exists():
+    live_scope_path = run_dir / ARTIFACTS["live_scope"]
+    httpx_output_path = httpx_dir / "output.json"
+    dud_output_path = httpx_dir / "dud_output.json"
+    ip_addresses_path = httpx_dir / "ip_addresses.json"
+    result_path = run_dir / "live_scope_result.json"
+
+    if live_scope_path.exists() and httpx_output_path.exists() and not force:
+        runner.log_event("httpx", "all", "skip", reason="output exists", path=str(live_scope_path))
+        return live_scope_path
+
+    if not full_scope_path.exists():
         raise FileNotFoundError(
-            f"Neither {live_scope_path} nor full_scope.txt exists — run Stage 1/2 first."
-        )
+            f"full_scope.txt not found at {full_scope_path} — run stage 1 (scope) first.")
 
     scope_snap = _load_scope_snapshot(run_dir)
-    program_name = (
-        (scope_snap.program_name if scope_snap and scope_snap.program_name else None)
-        or (scope_snap.target_slug if scope_snap and scope_snap.target_slug else None)
-        or run_dir.parent.name
-    )
+    program_name = ((scope_snap.program_name if scope_snap and scope_snap.program_name else None)
+                    or (scope_snap.target_slug if scope_snap and scope_snap.target_slug else None)
+                    or run_dir.parent.name)
 
-    # --- 1. Combine & deduplicate targets from Stage 1 + Stage 2 -----------
-    collected = _collect_targets(run_dir, live_scope_path, scope_snap, runner)
-    domains: list[str] = collected["domains"]
-    ips: list[str] = collected["ips"]
-    ip_to_hosts: dict[str, list[str]] = collected["ip_to_hosts"]
-    host_to_ip: dict[str, str] = collected["host_to_ip"]
-    blocked: list[dict[str, str]] = collected["blocked"]
-
-    _write_text_atomic(
-        nmap_dir / "targets_domains.txt",
-        "\n".join(domains) + ("\n" if domains else ""),
-    )
-    _write_text_atomic(
-        nmap_dir / "targets_ips.txt",
-        "\n".join(ips) + ("\n" if ips else ""),
-    )
-    _write_json_atomic(
-        nmap_dir / "targets_combined.json",
-        {
-            "domains": domains,
-            "ips": ips,
-            "ip_to_hosts": ip_to_hosts,
-            "host_to_ip": host_to_ip,
-            "blocked": blocked,
-            "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        },
-    )
-
-    # Build ordered sequential scan queue: domains/subdomains first, then unique IPs
-    scan_queue: list[tuple[str, str]] = [
-        *((d, "domain") for d in domains),
-        *((ip, "ip") for ip in ips),
-    ]
-
-    if not scan_queue:
-        _write_json_atomic(
-            result_path,
-            {
-                "total_targets": 0,
-                "scanned": 0,
-                "blocked": blocked,
-                "reason": "no eligible targets after scope/deny_cidrs filtering",
-                "generated_at": time.time(),
-            },
-        )
-        runner.log_event("nmap", "all", "complete", scanned=0, blocked=len(blocked))
-        return result_path
-
-    # --- 2. Determine Tier 2 opt-in targets --------------------------------
-    tier2_cfg = (cfg.get("nmap", {}) or {}).get("tier2", {}) or {}
-    tier2_enabled = bool(tier2_cfg.get("enabled", False))
-    if full_scan_hosts is None:
-        full_scan_hosts = tier2_cfg.get("hosts", []) or []
-    tier2_set = {str(h).strip().lower() for h in (full_scan_hosts or [])}
-    for h in list(tier2_set):
-        if h in host_to_ip:
-            tier2_set.add(host_to_ip[h])
-
-    # --- 3. Sequential scan loop (one target at a time + Telegram ping) ----
-    scanned: list[dict[str, Any]] = []
-    cache_hits: list[str] = []
-    errors: list[dict[str, str]] = []
-    timeout_per_host = int((cfg.get("timeouts", {}) or {}).get("nmap", 1800))
-    tg_enabled = notifier.is_configured(cfg)
-
-    for idx, (target, target_type) in enumerate(scan_queue, start=1):
-        safe_name = _safe_target_filename(target)
-        out_json = nmap_path(run_dir, safe_name)
-        xml_path = nmap_dir / f"{safe_name}.xml"
-        txt_path = nmap_dir / f"{safe_name}_results.txt"
-
-        # Idempotent per-target skip
-        if out_json.exists() and txt_path.exists() and not force:
-            cache_hits.append(target)
-            runner.log_event("nmap", target, "skip", reason="cached")
+    # Dedupe + scope/deny filter BEFORE probing.
+    seen: set[str] = set()
+    scope_hosts: list[str] = []
+    for l in full_scope_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not l.strip() or l.strip().startswith("#"):
             continue
+        h = normalize_domain(l)
+        if h and h not in seen:
+            seen.add(h)
+            scope_hosts.append(h)
 
-        # Defense-in-depth safety check right before execution
-        if target_type == "ip":
-            safe, reason = _is_ip_allowed(target, ip_to_hosts.get(target, []), scope_snap, runner)
-        else:
-            safe, reason = runner.guard_host(target)
+    probed_hosts: list[str] = []
+    denied_hosts: list[dict[str, str]] = []
+    for host in scope_hosts:
+        ok_scope, reason = _is_host_allowed_by_scope(host, scope_snap)
+        if not ok_scope:
+            denied_hosts.append({"host": host, "reason": reason})
+            runner.log_event("httpx", host, "denied", reason=reason)
+            continue
+        safe, greason = runner.guard_host(host)
         if not safe:
-            errors.append({"target": target, "error": f"denied:{reason}"})
-            runner.log_event("nmap", target, "denied", reason=reason)
+            denied_hosts.append({"host": host, "reason": greason})
+            runner.log_event("httpx", host, "denied", reason=greason)
+            continue
+        probed_hosts.append(host)
+
+    live_codes = set((cfg.get("httpx", {}) or {}).get("live_status_codes", []) or [])
+    per_host_timeout = int((cfg.get("timeouts", {}) or {}).get("httpx_per_host", 120))
+    geo_cache = enrich.GeoCache()
+    triage_on = ai.triage_enabled(cfg)
+
+    live_hosts: list[LiveHost] = []
+    duds: list[dict[str, Any]] = []
+    redirected_oos: list[dict[str, str]] = []
+    ai_intel: dict[str, str] = {}
+    fallback_used = 0
+    seen_urls: set[str] = set()
+
+    # --- Per-domain probe loop -------------------------------------------------
+    for host in probed_hosts:
+        raw_out = httpx_dir / f".{_safe_token(host)}_raw.jsonl"
+        res, records = _probe_host_httpx(runner, host, cfg, raw_out, per_host_timeout)
+
+        host_lives: list[LiveHost] = []
+        if records:
+            for rec in records:
+                if rec.get("failed") is True:
+                    continue
+                lh = _httpx_to_livehost(rec)
+                if lh is None:
+                    continue
+                if live_codes and lh.status_code not in live_codes:
+                    duds.append(_build_dud_record(host=host, reason=f"non_live_status:{lh.status_code}", rec=rec, lh=lh))
+                    continue
+                host_lives.append(lh)
+        elif res.missing_tool or not res.ok:
+            # Fail-safe: curl fallback when httpx is missing or errored.
+            fb = _probe_host_curl(runner, host, cfg, per_host_timeout)
+            if fb is not None:
+                host_lives.append(fb)
+                fallback_used += 1
+
+        if not host_lives:
+            duds.append(_build_dud_record(host=host, reason="no_response"))
             continue
 
-        use_tier2 = tier2_enabled and (target in tier2_set)
-        if use_tier2:
-            cmd = _build_tier2_cmd(target, xml_path, txt_path, cfg)
-            tier_label = "tier2"
-        else:
-            cmd = _build_tier1_cmd(target, xml_path, txt_path, cfg)
-            tier_label = "tier1"
+        for lh in host_lives:
+            # Post-redirect scope + deny guard.
+            final_host = normalize_domain(url_host(lh.final_url or lh.url))
+            ok_scope, reason = _is_host_allowed_by_scope(final_host, scope_snap)
+            if not ok_scope:
+                redirected_oos.append({"input": host, "final_host": final_host, "reason": reason})
+                denied_hosts.append({"host": final_host, "reason": f"redirect:{reason}"})
+                runner.log_event("httpx", final_host, "denied", reason=f"redirect:{reason}")
+                continue
+            safe, greason = runner.guard_host(final_host)
+            if not safe:
+                denied_hosts.append({"host": final_host, "reason": greason})
+                continue
+            if lh.url in seen_urls:
+                continue
+            seen_urls.add(lh.url)
 
-        t_item = time.time()
-        # For IP targets already verified via _is_ip_allowed above, pass safe_check=False
-        # so Runner.guard_host doesn't reject an IP literal against hostname-only in_scope_hosts.
-        res = runner.run(
-            "nmap",
-            target,
-            cmd,
-            timeout=timeout_per_host,
-            safe_check=(target_type != "ip"),
-        )
-        item_dur = round(time.time() - t_item, 2)
+            # Geo enrichment (ip-api via cache).
+            geo = None
+            if lh.host_ip and is_ip(lh.host_ip):
+                geo = geo_cache.lookup([lh.host_ip], cfg).get(lh.host_ip)
 
-        if not res.ok and not xml_path.exists():
-            errors.append({"target": target, "error": res.error or f"exit {res.returncode}"})
-            continue
+            # Cheap per-host AI triage → intel memory bank.
+            verdict = None
+            if triage_on:
+                verdict = ai.triage_asset(cfg, runner, program_name=program_name, stage="httpx",
+                                          tool="httpx", asset=host, facts=_ai_facts(lh, geo),
+                                          run_dir=run_dir)
+                if verdict and verdict.get("one_line"):
+                    ai_intel[host] = verdict["one_line"]
 
-        resolved_ip = target if target_type == "ip" else host_to_ip.get(target, "")
-        nmap_res = _xml_to_nmap_result(xml_path, target, resolved_ip)
-        if nmap_res is None:
-            errors.append({"target": target, "error": "xml parse failed"})
-            continue
+            # Beautiful per-domain artifact.
+            _write_json_atomic(httpx_dir / f"{_safe_token(final_host or host)}.json",
+                               _per_domain_report(lh, geo, verdict))
+            live_hosts.append(lh)
 
-        nmap_res_dict = nmap_res.model_dump()
-        nmap_res_dict["target_type"] = target_type
-        nmap_res_dict["hosts_on_ip"] = ip_to_hosts.get(resolved_ip, [target] if target_type == "domain" else [])
-        nmap_res_dict["scan_tier"] = tier_label
-        nmap_res_dict["results_txt_path"] = str(txt_path)
-        _write_json_atomic(out_json, nmap_res_dict)
+        runner.log_event("httpx", host, "complete", live=len(host_lives),
+                         attempts=getattr(res, "attempts", 1))
+        # best-effort cleanup of the transient raw file
+        try:
+            raw_out.unlink(missing_ok=True)
+        except OSError:
+            pass
 
-        open_count = len(nmap_res.open_ports)
-        scanned.append({
-            "target": target,
-            "target_type": target_type,
-            "ip": resolved_ip,
-            "tier": tier_label,
-            "open_ports": open_count,
-            "total_ports_recorded": len(nmap_res.ports),
-            "results_txt": str(txt_path),
-            "results_json": str(out_json),
-            "duration_seconds": item_dur,
-        })
-        runner.log_event(
-            "nmap", target, "complete",
-            target_type=target_type,
-            tier=tier_label,
-            open_ports=open_count,
-            duration=item_dur,
-        )
+    # --- Batch-fill geo for IP inventory (reuses cache; one extra pass max) ----
+    all_ips = sorted({lh.host_ip for lh in live_hosts if lh.host_ip and is_ip(lh.host_ip)})
+    geo_by_ip = geo_cache.lookup(all_ips, cfg) if all_ips else {}
 
-        # Send per-target Telegram notification immediately upon completion
-        if tg_enabled:
-            msg = format_nmap_target_telegram(
-                program_name=program_name,
-                target=target,
-                target_type=target_type,
-                nmap_res=nmap_res,
-                tier_label=tier_label,
-                duration_s=item_dur,
-                index=idx,
-                total=len(scan_queue),
-            )
-            notifier.send_telegram(cfg, msg, parse_mode="HTML", runner=runner, stage="nmap")
-
-    # --- 4. Write stage provenance -----------------------------------------
+    ip_inventory = _build_ip_inventory(live_hosts, duds, geo_by_ip)
+    eval_score = _compute_evaluation_score(probed_count=len(probed_hosts),
+                                           live_hosts=live_hosts, ip_summary=ip_inventory["summary"])
     duration_s = round(time.time() - t0, 2)
-    _write_json_atomic(
-        result_path,
-        {
-            "program_name": program_name,
-            "domains_queued": len(domains),
-            "ips_queued": len(ips),
-            "total_targets": len(scan_queue),
-            "scanned": len(scanned),
-            "cache_hits": len(cache_hits),
-            "blocked": blocked,
-            "errors": errors,
-            "tier2_enabled": tier2_enabled,
-            "scans": scanned,
-            "duration_seconds": duration_s,
-            "generated_at": time.time(),
-            "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        },
-    )
 
-    runner.log_event(
-        "nmap", "all", "complete",
-        targets=len(scan_queue),
-        scanned=len(scanned),
-        cached=len(cache_hits),
-        blocked=len(blocked),
-        errors=len(errors),
-        duration=duration_s,
-    )
+    # --- Aggregate artifacts ---------------------------------------------------
+    live_dumped = [lh.model_dump() for lh in live_hosts]
+    _write_json_atomic(live_scope_path, live_dumped)
+    _write_json_atomic(httpx_output_path, {
+        "stage": "httpx", "program": program_name, "mode": "per_domain",
+        "duration_seconds": duration_s, "evaluation": eval_score,
+        "summary": {"input_hosts": len(scope_hosts), "probed_hosts": len(probed_hosts),
+                    "live_hosts": len(live_hosts), "dud_hosts": len(duds),
+                    "denied_or_oos": len(denied_hosts),
+                    "redirected_out_of_scope": len(redirected_oos),
+                    "curl_fallback_used": fallback_used,
+                    "unique_ips": ip_inventory["summary"]["unique_ips"]},
+        "redirected_out_of_scope": redirected_oos, "live_hosts": live_dumped,
+        "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    _write_json_atomic(dud_output_path, {
+        "stage": "httpx",
+        "summary": {"total_duds": len(duds), "duds_with_cname": sum(1 for d in duds if d.get("has_cname"))},
+        "duds": duds, "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    _write_json_atomic(ip_addresses_path, ip_inventory)
+    _write_json_atomic(result_path, {
+        "program_name": program_name, "input_hosts": len(scope_hosts),
+        "probed_hosts": len(probed_hosts), "live_hosts": len(live_hosts),
+        "dud_hosts": len(duds), "curl_fallback_used": fallback_used,
+        "denied_hosts": denied_hosts, "redirected_out_of_scope": redirected_oos,
+        "evaluation": eval_score, "ai_triage_enabled": triage_on,
+        "unique_ips": ip_inventory["summary"]["unique_ips"], "duration_seconds": duration_s,
+        "generated_at": time.time()})
 
-    return result_path
+    runner.log_event("httpx", "all", "complete", input=len(scope_hosts),
+                     probed=len(probed_hosts), live=len(live_hosts), duds=len(duds),
+                     denied=len(denied_hosts), fallback=fallback_used,
+                     unique_ips=ip_inventory["summary"]["unique_ips"],
+                     eval_score=eval_score["score"], output=str(live_scope_path))
+
+    # --- Per-stage Telegram summary -------------------------------------------
+    if notifier.is_configured(cfg):
+        notifier.send_telegram(cfg, _format_dispatch(
+            run_dir=run_dir, scope_snap=scope_snap, program_name=program_name,
+            probed=len(probed_hosts), live_hosts=live_hosts, duds=duds,
+            ip_summary=ip_inventory["summary"], eval_score=eval_score,
+            blocked=len(denied_hosts), duration_s=duration_s, ai_intel=ai_intel,
+            fallback_used=fallback_used,
+        ), parse_mode="HTML", runner=runner, stage="httpx")
+
+    return live_scope_path

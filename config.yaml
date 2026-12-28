@@ -785,6 +785,7 @@ apk:
 timeouts:
   scope: 900
   httpx: 1800
+  httpx_per_host: 120      # per-domain probe cap (Stage 2 probes one host at a time)
   nmap: 1800
   ffuf: 1800
   katana: 900

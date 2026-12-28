@@ -1521,6 +1521,8 @@ def main() -> int:
         cfg.setdefault("profile", {})["active"] = args.profile
     profile_name = cfg.get("profile", {}).get("active", "balanced")
 
+    if args.ai:
+        cfg.setdefault("ai", {})["enabled"] = args.ai   # so stage triage honors --ai too
     ai_status, ai_enabled = resolve_ai_status(cfg, args.ai)
     if args.ai == "true" and not ai_enabled:
         print(f"[AI] {ai_status}", file=sys.stderr)
