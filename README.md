@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="images/ragnarok_banner.jpeg" alt="Ragnarök — Valhalla Security Labs" width="100%" />
+<img src="images/ragnarok_banner1.png" alt="Ragnarök — Valhalla Security Labs" width="100%" />
 
 # ⚔ Ragnarök
 
@@ -54,7 +54,9 @@ for every confirmed finding.
 ---
 
 ## ⚡ The Pipeline
-
+<div align="center">
+<img src="images/raganarok_pipeline_flow.png" alt="Ragnarök — Valhalla Security Labs" width="100%" />
+</div>
 Ragnarök executes stages in **canonical order — always.** `--services` reorders
 nothing; type stages backwards, out of order, or partial, and the pipeline still runs
 them in correct, dependency-respecting order, failing **loudly** on any missing
