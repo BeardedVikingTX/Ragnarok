@@ -64,10 +64,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 
+from lib import identity
 from lib import ledger
 from lib import values_store as vstore
 from lib.program_loader import (
@@ -622,6 +623,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mgmt.add_argument("--set-zap-auth", nargs=2, metavar=("USERNAME", "PASSWORD"), help="Store the test-account credentials ZAP uses for authenticated scans.")
     mgmt.add_argument("--set-mobsf-api", metavar="KEY", help="Store a MobSF API key for the APK auditor stage.")
 
+    # --- Crawler bot-identity & email server (Stage-4 custom crawler) --------
+    mgmt.add_argument("--set-email-address", metavar="ADDRESS", help="Store the crawler's inbox address (e.g. you@domain). Host is derived from the domain unless --set-email-host is given.")
+    mgmt.add_argument("--set-email-password", metavar="PASSWORD", help="Store the inbox password in the chmod-600 vault ONLY (never echoed, never written to any artifact). Prefer setting this on your own machine.")
+    mgmt.add_argument("--set-email-host", metavar="HOST", help="Override the IMAP/SMTP server host (default: the email address domain).")
+    mgmt.add_argument("--set-email-in-imap", metavar="PORT", type=int, help="Store the IMAP (incoming) port, e.g. 993.")
+    mgmt.add_argument("--set-email-smtp-port", metavar="PORT", type=int, help="Store the SMTP (outgoing) port, e.g. 465.")
+    mgmt.add_argument("--set-phone", metavar="PHONE", help="Store the crawler bot-identity phone number used for form fields.")
+    mgmt.add_argument("--set-bot-full-name", metavar="FULL_NAME", help="Store the crawler bot-identity full name; auto-split into first/middle/last for form fields.")
+
     mgmt.add_argument("--show-config", action="store_true", help="Print the fully resolved config (config.yaml + values merged), secrets redacted.")
     mgmt.add_argument("--show-values-path", action="store_true", help="Print where your local values file lives (or would be created).")
     mgmt.add_argument("--show-program", metavar="FILE", help="Print a human-readable summary of a converted .program.json (rewards, scope, restrictions) without running anything.")
@@ -786,6 +796,52 @@ def _do_set_mobsf_api(args, cfg) -> tuple[bool, str]:
     return True, f"[✓] MobSF API key stored at {path} ({vstore.redact_scalar(args.set_mobsf_api)})."
 
 
+def _do_set_email(args, cfg) -> tuple[bool, str]:
+    """Store the crawler inbox address/host/ports (and, separately, the
+    password) in the vault. The password is NEVER echoed back."""
+    updates: dict[str, Any] = {}
+    notes: list[str] = []
+    if args.set_email_address:
+        addr = args.set_email_address.strip()
+        updates["email.address"] = addr
+        notes.append(f"address={addr!r}")
+        if not args.set_email_host and "@" in addr:
+            updates["email.host"] = addr.split("@", 1)[1]
+            notes.append(f"host={updates['email.host']!r} (derived)")
+    if args.set_email_host:
+        updates["email.host"] = args.set_email_host.strip()
+        notes.append(f"host={args.set_email_host.strip()!r}")
+    if args.set_email_in_imap:
+        updates["email.imap_port"] = int(args.set_email_in_imap)
+        notes.append(f"imap={args.set_email_in_imap}")
+    if args.set_email_smtp_port:
+        updates["email.smtp_port"] = int(args.set_email_smtp_port)
+        notes.append(f"smtp={args.set_email_smtp_port}")
+    if args.set_email_password:
+        updates["email.password"] = args.set_email_password
+        notes.append("password=stored (redacted)")
+    if not updates:
+        return False, "[✗] No email values provided."
+    path = vstore.set_many(cfg, updates)
+    return True, f"[✓] Email settings stored at {path} ({', '.join(notes)})."
+
+
+def _do_set_phone(args, cfg) -> tuple[bool, str]:
+    path = vstore.set_path(cfg, "identity.phone", args.set_phone.strip())
+    return True, f"[✓] Bot-identity phone stored at {path} ({args.set_phone.strip()!r})."
+
+
+def _do_set_bot_full_name(args, cfg) -> tuple[bool, str]:
+    full = args.set_bot_full_name.strip()
+    path = vstore.set_path(cfg, "identity.full_name", full)
+    parts = identity.split_name(full)
+    bits = [f"first={parts['first']!r}"]
+    if parts["middle"]:
+        bits.append(f"middle={parts['middle']!r}")
+    bits.append(f"last={parts['last']!r}")
+    return True, f"[✓] Bot-identity name stored at {path} (full={full!r} → {', '.join(bits)})."
+
+
 def _do_show_config(args, cfg) -> tuple[bool, str]:
     merged = _resolved_cfg_with_values(cfg)
     redacted = vstore.redact_tree(merged)
@@ -891,6 +947,13 @@ def handle_management(args: argparse.Namespace, cfg: dict) -> Optional[int]:
         actions.append(("--set-zap-auth", _do_set_zap_auth(args, cfg)))
     if args.set_mobsf_api:
         actions.append(("--set-mobsf-api", _do_set_mobsf_api(args, cfg)))
+    if any([args.set_email_address, args.set_email_password, args.set_email_host,
+            args.set_email_in_imap, args.set_email_smtp_port]):
+        actions.append(("--set-email-*", _do_set_email(args, cfg)))
+    if args.set_phone:
+        actions.append(("--set-phone", _do_set_phone(args, cfg)))
+    if args.set_bot_full_name:
+        actions.append(("--set-bot-full-name", _do_set_bot_full_name(args, cfg)))
     if args.show_config:
         actions.append(("--show-config", _do_show_config(args, cfg)))
     if args.show_values_path:

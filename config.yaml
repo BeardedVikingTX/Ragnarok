@@ -486,12 +486,28 @@ mail:
   verification_poll_interval_seconds: 10
   verification_poll_timeout_seconds: 180
 
-  # Test-account identity used when Ragnarok registers on in-scope targets for
-  # authenticated scanning. ONLY avatar_path is non-sensitive. full_name,
-  # phone, dob, and address resolve from values.yaml [identity] — never here.
+  # Test-account persona ("bot identity") used by the Stage-4 crawler to
+  # recognize login/registration forms and — ONLY when crawler.auto_register is
+  # explicitly enabled — fill them on AUTHORIZED, in-scope targets.
+  #
+  # The values below are DEFAULTS. Override locally (chmod 600 vault), never in
+  # this file, via:
+  #   python3 ragnarok.py --set-bot-full-name "First Middle Last"
+  #   python3 ragnarok.py --set-phone 555-123-4567
+  #   python3 ragnarok.py --set-email-address you@domain  --set-email-password ****
+  #   python3 ragnarok.py --set-email-in-imap 993  --set-email-smtp-port 465
+  # Overrides resolve from values.yaml [identity] and [email]; the email
+  # PASSWORD lives only in the vault and is never written to any artifact/log.
   identity:
-    avatar_path: "ragnarok_logo.jpeg"
     alias: "RAGNAROK"
+    full_name: "Ragnarok BB_Runner"     # split into first/middle/last at runtime
+    avatar_path: "images/ragnarok_avatar.png"
+    phone: "682-338-2771"
+    location:
+      city: "Fort Worth"
+      state: "TX"
+      zip: "76179"
+      country: "USA"
 
 # -----------------------------------------------------------------------------
 # Reporting — turns confirmed findings into submittable write-ups.
@@ -604,6 +620,54 @@ ffuf:
       - -jc
       - -kf
   fail_fast_on_repeat_timeout: true
+
+# -----------------------------------------------------------------------------
+# Custom in-house crawler / spider (Stage 4) — scope-locked site mapping.
+#
+# The crawler maps every reachable in-scope page, classifies each form it finds
+# (login / registration / search / contact / other), extracts the field names a
+# form expects, and writes one rich record per page to
+#   runs/<target>/<run>/site_mapping/<domain>_results.json
+# Optionally it asks the cheap AI model for a one-line brief of notable pages.
+#
+# ⚠️  ACCOUNT CREATION / LOGIN AUTOMATION IS OFF BY DEFAULT.
+#     Submitting registration or login forms can VIOLATE a program's rules of
+#     engagement — many forbid bots/automated interaction or require a specific
+#     email alias. Enable the gates below ONLY after you confirm in writing that
+#     the program permits automated account creation. When enabled it acts on
+#     in-scope hosts ONLY and STOPS at any CAPTCHA / bot-check (it never tries to
+#     bypass one). Detection & mapping above never submit anything.
+# -----------------------------------------------------------------------------
+crawler:
+  enabled: true
+  detect_auth_pages: true            # classify login/registration forms (recon only)
+  follow_assets: true                # inspect header/footer CSS & JS references
+  site_mapping:
+    enabled: true
+    dir: "site_mapping"
+    max_pages_per_host: 500
+  ai_summary:
+    enabled: true                    # per-page brief via the cheap AI model (ledger-gated)
+    only_pages_with_forms: true      # prioritize auth/forms pages to cap spend
+    max_pages_per_host: 12           # hard cap on AI calls per domain
+  auto_register:
+    enabled: false                   # ⚠️ opt-in — see ROE warning above
+    confirm_program_allows: false    # must ALSO be true (double gate) before any submit
+    stop_on_captcha: true            # never attempt to bypass a human/bot check
+  auto_login:
+    enabled: false                   # ⚠️ opt-in — requires a stored test-account password
+    stop_on_captcha: true
+
+# -----------------------------------------------------------------------------
+# Built-in fail-safe web probe (lib/webcheck). Read-only. Used by the audit
+# stages (nikto/nuclei/zap) when the primary scanner is missing, errors out, or
+# returns nothing — so a stage still captures headers, banners, cookie flags,
+# dangerous HTTP methods, and content-validated sensitive-file exposure rather
+# than producing an empty result. Never fuzzes, exploits, or submits forms.
+# -----------------------------------------------------------------------------
+webcheck:
+  enabled: true
+  max_paths: 12          # cap on curated sensitive-path GETs per host
 
 nikto:
   tuning: "123456789"

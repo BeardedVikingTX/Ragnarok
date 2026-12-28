@@ -48,6 +48,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urldefrag, urljoin, urlparse
 
+from lib import ai
+from lib import identity as botid
 from lib import notifier
 from lib.normalize import (
     dedupe_urls,
@@ -460,6 +462,141 @@ def _extract_links_from_body(url: str, content_type: str, body: str) -> dict[str
     }
 
 
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _page_title(body: str) -> str:
+    m = _TITLE_RE.search(body or "")
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", m.group(1)).strip()[:200]
+
+
+class _FormParser(HTMLParser):
+    """Captures each <form> with its action/method and input/select/textarea
+    fields (name + type), plus any submit button text — enough to classify the
+    form and know which fields a registration/login would require."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.forms: list[dict[str, Any]] = []
+        self._cur: Optional[dict[str, Any]] = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        a = {k.lower(): (v or "").strip() for k, v in attrs if k}
+        t = tag.lower()
+        if t == "form":
+            self._cur = {
+                "action": a.get("action", ""),
+                "method": (a.get("method", "get") or "get").lower(),
+                "fields": [],
+                "submit_texts": [],
+            }
+        elif t in ("input", "select", "textarea") and self._cur is not None:
+            itype = (a.get("type", "text") if t == "input" else t).lower()
+            name = a.get("name") or a.get("id") or ""
+            if itype in ("submit", "button", "image"):
+                val = a.get("value") or a.get("aria-label") or ""
+                if val:
+                    self._cur["submit_texts"].append(val)
+            self._cur["fields"].append({
+                "name": name,
+                "type": itype,
+                "required": "required" in a,
+                "autocomplete": a.get("autocomplete", ""),
+            })
+        elif t == "button" and self._cur is not None:
+            val = a.get("value") or ""
+            if val:
+                self._cur["submit_texts"].append(val)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form" and self._cur is not None:
+            self.forms.append(self._cur)
+            self._cur = None
+
+    def close(self) -> None:  # flush an unterminated trailing form
+        if self._cur is not None:
+            self.forms.append(self._cur)
+            self._cur = None
+        super().close()
+
+
+_REG_WORDS = ("register", "signup", "sign up", "sign-up", "create account",
+              "create an account", "join", "new account", "get started", "enroll")
+_LOGIN_WORDS = ("login", "log in", "log-in", "signin", "sign in", "sign-in", "authenticate")
+_CONFIRM_WORDS = ("confirm", "retype", "repeat", "verify password", "password again")
+_NAME_FIELDS = ("fname", "firstname", "first_name", "lname", "lastname", "last_name",
+                "fullname", "full_name", "name")
+_SEARCH_WORDS = ("search", "query", "q")
+_CONTACT_WORDS = ("contact", "message", "subject", "comment", "feedback", "inquiry")
+
+
+def _classify_form(form: dict[str, Any], page_url: str) -> str:
+    fields = form.get("fields", []) or []
+    ftypes = [str(f.get("type", "")).lower() for f in fields]
+    fnames = [str(f.get("name", "")).lower() for f in fields]
+    autos = [str(f.get("autocomplete", "")).lower() for f in fields]
+    blob = " ".join([
+        form.get("action", "") or "", page_url or "",
+        " ".join(fnames), " ".join(form.get("submit_texts", []) or []),
+        " ".join(autos),
+    ]).lower()
+
+    pw_count = ftypes.count("password") + sum(1 for a in autos if "password" in a)
+    has_pw = pw_count > 0
+    has_email = "email" in ftypes or any("email" in n for n in fnames) or any("email" in a for a in autos)
+    has_name = any(any(nf in n for nf in _NAME_FIELDS) for n in fnames)
+
+    reg_hit = (
+        pw_count >= 2
+        or any(w in blob for w in _REG_WORDS)
+        or any(w in blob for w in _CONFIRM_WORDS)
+        or (has_pw and has_email and has_name)
+    )
+    login_hit = any(w in blob for w in _LOGIN_WORDS)
+
+    if has_pw:
+        if reg_hit and not (login_hit and pw_count == 1):
+            return "registration"
+        if login_hit:
+            return "login"
+        return "login" if pw_count == 1 else "registration"
+
+    # No password field.
+    if "search" in ftypes or any(n in _SEARCH_WORDS for n in fnames) or "search" in blob:
+        return "search"
+    if any(w in blob for w in _CONTACT_WORDS):
+        return "contact"
+    if has_email and ("subscribe" in blob or "newsletter" in blob or "signup" in blob):
+        return "subscribe"
+    return "other"
+
+
+def _extract_forms(body: str, page_url: str) -> list[dict[str, Any]]:
+    parser = _FormParser()
+    try:
+        parser.feed(body)
+        parser.close()
+    except Exception:  # noqa: BLE001
+        pass
+    out: list[dict[str, Any]] = []
+    for f in parser.forms:
+        ftype = _classify_form(f, page_url)
+        out.append({
+            "type": ftype,
+            "action": urljoin(page_url, f.get("action", "")) if f.get("action") else page_url,
+            "method": f.get("method", "get"),
+            "fields": [
+                {"name": fd.get("name", ""), "type": fd.get("type", ""),
+                 "required": bool(fd.get("required"))}
+                for fd in f.get("fields", []) or [] if fd.get("name") or fd.get("type") not in ("submit", "button")
+            ],
+            "submit_texts": f.get("submit_texts", []) or [],
+        })
+    return out
+
+
 def _fetch_page(
     url: str,
     headers: dict[str, str],
@@ -597,6 +734,9 @@ def _crawl_and_archive_host(
     oos_links_skipped: set[str] = set()
     not_found_count = 0
     fetch_errors = 0
+    site_map: list[dict[str, Any]] = []
+    login_pages: list[str] = []
+    registration_pages: list[str] = []
 
     while queue and len(indexed_urls) + not_found_count + fetch_errors < max_urls:
         url, depth, src = queue.popleft()
@@ -637,6 +777,27 @@ def _crawl_and_archive_host(
             css_assets.add(c)
         for f in extracted["forms"]:
             forms_found.add(f)
+
+        # Classify forms + record this page in the site map (recon only)
+        is_html = ("html" in ct.lower()) or (not ct)
+        page_forms = _extract_forms(body, final_url) if is_html else []
+        for pf in page_forms:
+            if pf["type"] == "login":
+                login_pages.append(final_url)
+            elif pf["type"] == "registration":
+                registration_pages.append(final_url)
+        site_map.append({
+            "url": normalize_url(final_url),
+            "status": status,
+            "title": _page_title(body) if is_html else "",
+            "content_type": ct,
+            "depth": depth,
+            "discovered_from": src,
+            "forms": page_forms,
+            "js": extracted["scripts"],
+            "css": extracted["stylesheets"],
+            "ai_summary": None,
+        })
 
         # Save per-page archive: runs/<target>/<timestamp>/ffuf/<domain>/<page>.txt
         page_path = domain_dir / _page_filename(final_url)
@@ -684,7 +845,159 @@ def _crawl_and_archive_host(
         "oos_links_skipped": sorted(oos_links_skipped),
         "not_found_skipped": not_found_count,
         "fetch_errors": fetch_errors,
+        "site_map": site_map,
+        "login_pages": sorted(set(login_pages)),
+        "registration_pages": sorted(set(registration_pages)),
     }
+
+
+# -----------------------------------------------------------------------------
+# AI page briefs, site-map persistence, and the (gated) auto-register record
+# -----------------------------------------------------------------------------
+
+def _summarize_site_map(
+    cfg: dict,
+    runner: Runner,
+    *,
+    program_name: str,
+    host: str,
+    site_map: list[dict[str, Any]],
+    run_dir: Path,
+) -> int:
+    """Attach a one-line AI brief to the most interesting pages (auth/forms
+    first), capped by crawler.ai_summary.max_pages_per_host. Ledger-gated and
+    fail-open: any error or a budget stop simply ends summarization."""
+    cr = cfg.get("crawler", {}) or {}
+    ai_cfg = cr.get("ai_summary", {}) or {}
+    if not (str(ai_cfg.get("enabled", True)).strip().lower() != "false" and ai.triage_enabled(cfg)):
+        return 0
+
+    only_forms = bool(ai_cfg.get("only_pages_with_forms", True))
+    cap = int(ai_cfg.get("max_pages_per_host", 12))
+
+    def _rank(rec: dict[str, Any]) -> int:
+        types = [f.get("type") for f in rec.get("forms", []) or []]
+        if "registration" in types:
+            return 0
+        if "login" in types:
+            return 1
+        if rec.get("forms"):
+            return 2
+        return 3
+
+    summarized = 0
+    attempts = 0
+    for rec in sorted(site_map, key=_rank):
+        if attempts >= cap:
+            break
+        if only_forms and not rec.get("forms"):
+            continue
+        attempts += 1
+        path = urlparse(rec["url"]).path or "/"
+        asset = _safe_token(f"{url_host(rec['url'])}{path}") or "page"
+        facts = {
+            "url": rec["url"],
+            "title": rec.get("title"),
+            "status": rec.get("status"),
+            "forms": [
+                {"type": f.get("type"), "fields": [x.get("name") for x in f.get("fields", []) or []]}
+                for f in rec.get("forms", []) or []
+            ],
+            "js_count": len(rec.get("js", []) or []),
+            "css_count": len(rec.get("css", []) or []),
+        }
+        try:
+            res = ai.triage_asset(
+                cfg, runner,
+                program_name=program_name, stage="crawler", tool="page",
+                asset=f"{_safe_token(host)}_{asset}", facts=facts, run_dir=run_dir,
+            )
+        except Exception:  # noqa: BLE001
+            res = None
+        if res is None:          # disabled mid-run or budget exhausted — stop spending
+            break
+        if res.get("one_line"):
+            rec["ai_summary"] = res["one_line"]
+            summarized += 1
+    return summarized
+
+
+def _auto_register_status(cfg: dict, registration_detected: bool) -> dict[str, Any]:
+    """Resolve the double-gated account-creation posture. NEVER submits a form
+    here — this records intent only. Actual submission ships behind both gates."""
+    reg = (cfg.get("crawler", {}) or {}).get("auto_register", {}) or {}
+    enabled = bool(reg.get("enabled", False))
+    confirmed = bool(reg.get("confirm_program_allows", False))
+    if not registration_detected:
+        return {"enabled": enabled, "status": "no_registration_form_found", "account": None}
+    if not enabled:
+        return {
+            "enabled": False, "status": "disabled", "account": None,
+            "note": ("Registration form detected. Enable crawler.auto_register.enabled "
+                     "AND confirm_program_allows ONLY if the program permits automated "
+                     "account creation — otherwise register manually."),
+        }
+    if not confirmed:
+        return {
+            "enabled": True, "status": "blocked_second_gate", "account": None,
+            "note": "auto_register.enabled is on but confirm_program_allows is false — refusing to submit.",
+        }
+    return {
+        "enabled": True, "status": "armed_not_implemented", "account": None,
+        "note": "Form-submission engine ships in the next release; no account was created.",
+    }
+
+
+def _write_site_mapping(
+    run_dir: Path,
+    cfg: dict,
+    *,
+    program_name: str,
+    host: str,
+    base_url: str,
+    spider_res: dict[str, Any],
+    ai_count: int,
+    identity_public: dict[str, Any],
+) -> Path:
+    cr = cfg.get("crawler", {}) or {}
+    sm_cfg = cr.get("site_mapping", {}) or {}
+    sm_dir = run_dir / str(sm_cfg.get("dir", "site_mapping"))
+    sm_dir.mkdir(parents=True, exist_ok=True)
+
+    site_map = spider_res["site_map"]
+    login_urls = spider_res["login_pages"]
+    reg_urls = spider_res["registration_pages"]
+    forms_total = sum(len(r.get("forms", []) or []) for r in site_map)
+
+    doc = {
+        "program": program_name,
+        "host": host,
+        "base_url": base_url,
+        "generated_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "summary": {
+            "pages": len(site_map),
+            "forms": forms_total,
+            "login_pages": len(login_urls),
+            "registration_pages": len(reg_urls),
+            "js_assets": len(spider_res["js_assets"]),
+            "css_assets": len(spider_res["css_assets"]),
+            "ai_summarized": ai_count,
+        },
+        "auth": {
+            "login_detected": bool(login_urls),
+            "registration_detected": bool(reg_urls),
+            "login_urls": login_urls,
+            "registration_urls": reg_urls,
+            "auto_register": _auto_register_status(cfg, bool(reg_urls)),
+        },
+        # Non-secret persona a manual (or opt-in) registration would fill. The
+        # email password is never included here.
+        "identity_would_use": identity_public,
+        "pages": site_map,
+    }
+    path = sm_dir / f"{_safe_token(host)}_results.json"
+    _write_json_atomic(path, doc)
+    return path
 
 
 # -----------------------------------------------------------------------------
@@ -707,20 +1020,30 @@ def format_ffuf_domain_telegram(
     duration_s: float,
     index: int,
     total: int,
+    login_pages: int = 0,
+    registration_pages: int = 0,
+    ai_summarized: int = 0,
+    auto_register_status: str = "disabled",
 ) -> str:
     esc = notifier.escape_html
     lines = [
-        f"⚔️ <b>RAGNAROK // FFUF &amp; SPIDER [{index}/{total}]</b>",
+        f"⚔️ <b>RAGNAROK // CRAWLER &amp; SPIDER [{index}/{total}]</b>",
         f"🎯 <b>Target:</b> <code>{esc(program_name)}</code>",
         f"🌐 <b>Domain:</b> <code>{esc(host)}</code>  <i>({duration_s:.1f}s)</i>",
         f"🔗 <b>Base:</b> <code>{esc(base_url)}</code>",
         "",
         "<b>ᚠ SITE MAP TELEMETRY</b>",
-        f"  📄 <b>Pages Indexed &amp; Archived:</b> <b>{pages_indexed}</b>  <i>(ffuf/{esc(_safe_token(host))}/)</i>",
+        f"  📄 <b>Pages Indexed &amp; Archived:</b> <b>{pages_indexed}</b>  <i>(site_mapping/{esc(_safe_token(host))}_results.json)</i>",
         f"  🔍 <b>Total Unique URLs:</b> <b>{total_urls}</b> <i>(ffuf: {ffuf_hits} • katana: {katana_urls})</i>",
         f"  🧩 <b>Assets Mapped:</b> <b>{js_count}</b> JS • <b>{css_count}</b> CSS • <b>{params_count}</b> query params",
         f"  🛡️ <b>Out-of-Scope Links Blocked:</b> <b>{oos_skipped}</b>",
+        "",
+        "<b>ᚾ AUTH SURFACE</b>",
+        f"  🔑 <b>Login pages:</b> <b>{login_pages}</b>  •  📝 <b>Registration pages:</b> <b>{registration_pages}</b>",
+        f"  🤖 <b>Auto-register:</b> <code>{esc(auto_register_status)}</code>",
     ]
+    if ai_summarized:
+        lines.append(f"  🧠 <b>AI page briefs:</b> <b>{ai_summarized}</b>")
     return "\n".join(lines)
 
 
@@ -831,6 +1154,9 @@ def run_stage(
     processed: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
+    # Non-secret persona a manual/opt-in registration would fill (password stripped).
+    identity_public = botid.public_identity(botid.resolve_identity(cfg, cfg))
+
     for idx, (host, base_url) in enumerate(eligible_hosts, start=1):
         t_host = time.time()
         safe_host = _safe_token(host)
@@ -938,6 +1264,22 @@ def run_stage(
         _write_json_atomic(out_path, ffuf_res.model_dump())
 
         pages_indexed = len(spider_res["page_files"])
+
+        # --- 3e-bis. AI page briefs + scope-locked site-map persistence ----
+        ai_count = _summarize_site_map(
+            cfg, runner,
+            program_name=program_name, host=host,
+            site_map=spider_res["site_map"], run_dir=run_dir,
+        )
+        site_map_path = _write_site_mapping(
+            run_dir, cfg,
+            program_name=program_name, host=host, base_url=base_url,
+            spider_res=spider_res, ai_count=ai_count, identity_public=identity_public,
+        )
+        auto_reg = _auto_register_status(cfg, bool(spider_res["registration_pages"]))
+        n_login = len(spider_res["login_pages"])
+        n_reg = len(spider_res["registration_pages"])
+
         processed.append({
             "host": host,
             "base_url": base_url,
@@ -949,6 +1291,11 @@ def run_stage(
             "css_assets": len(spider_res["css_assets"]),
             "parameters": len(params),
             "oos_links_skipped": len(spider_res["oos_links_skipped"]),
+            "login_pages": n_login,
+            "registration_pages": n_reg,
+            "ai_summarized": ai_count,
+            "auto_register": auto_reg["status"],
+            "site_map_file": str(site_map_path),
             "page_archive_dir": str(domain_archive_dir),
             "duration_seconds": host_dur,
             "errors": host_errors,
@@ -960,6 +1307,10 @@ def run_stage(
             pages_indexed=pages_indexed,
             all_urls=len(all_urls),
             params=len(params),
+            login_pages=n_login,
+            registration_pages=n_reg,
+            ai_summarized=ai_count,
+            auto_register=auto_reg["status"],
             oos_skipped=len(spider_res["oos_links_skipped"]),
             duration=host_dur,
         )
@@ -981,6 +1332,10 @@ def run_stage(
                 duration_s=host_dur,
                 index=idx,
                 total=len(eligible_hosts),
+                login_pages=n_login,
+                registration_pages=n_reg,
+                ai_summarized=ai_count,
+                auto_register_status=auto_reg["status"],
             )
             notifier.send_telegram(cfg, msg, parse_mode="HTML", runner=runner, stage="ffuf")
 

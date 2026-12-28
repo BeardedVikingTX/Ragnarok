@@ -47,7 +47,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from lib import ai
 from lib import notifier
+from lib import webcheck
 from lib.normalize import normalize_domain, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import (
@@ -59,6 +61,60 @@ from lib.schema import (
     scope_policy_path,
     zap_path,
 )
+
+_WEBCHECK_RISK = {"high": "High", "medium": "Medium", "low": "Low", "info": "Informational"}
+
+
+def _fallback_alerts(base_url: str, cfg: dict) -> list[ZapAlert]:
+    """Map the read-only built-in webcheck probe into ZapAlert objects, used
+    when ZAP is missing/errored/empty so the stage still reports real signal."""
+    out: list[ZapAlert] = []
+    for item in webcheck.probe(base_url, cfg):
+        out.append(ZapAlert(
+            plugin_id=None,
+            alert=item["title"],
+            name=item["title"],
+            risk=_WEBCHECK_RISK.get(item["severity"], "Informational"),
+            confidence="Medium",
+            url=item.get("url"),
+            method=item.get("method", "GET"),
+            param=None,
+            attack=None,
+            evidence=item.get("evidence"),
+            description=item.get("evidence"),
+            solution=None,
+            reference=None,
+            cwe_id=None,
+            wasc_id=None,
+            source=item["source"],
+        ))
+    return out
+
+
+def _ai_triage_host(
+    cfg: dict, runner: Runner, *, program_name: str, host: str,
+    triage: dict[str, Any], run_dir: Path,
+) -> str:
+    """One cheap, ledger-gated AI brief over this host's actionable ZAP alerts."""
+    if not ai.triage_enabled(cfg):
+        return ""
+    facts = {
+        "host": host,
+        "risk_counts": triage.get("risk_counts"),
+        "actionable": [
+            {"risk": a.get("risk"), "name": a.get("name"), "url": a.get("url"), "param": a.get("param")}
+            for a in triage.get("actionable_alerts", [])[:20]
+        ],
+        "cwe_ids": triage.get("cwe_ids", []),
+    }
+    try:
+        res = ai.triage_asset(
+            cfg, runner, program_name=program_name, stage="zap",
+            tool="zap", asset=host, facts=facts, run_dir=run_dir,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    return (res or {}).get("one_line", "") if res else ""
 
 
 _RISK_ORDER = {
@@ -737,12 +793,14 @@ def format_zap_domain_telegram(
     duration_s: float,
     index: int,
     total: int,
+    ai_summary: str = "",
+    fallback_used: bool = False,
 ) -> str:
     esc = notifier.escape_html
     c = triage["risk_counts"]
     actionable = triage["actionable_alerts"]
     total_alerts = sum(c.values())
-    scan_badge = "OK" if zap_ok else "PARTIAL"
+    scan_badge = ("OK" if zap_ok else "PARTIAL") + (" • failsafe" if fallback_used else "")
     auth_badge = "Auth" if auth_ready else "Unauth"
 
     lines = [
@@ -773,6 +831,10 @@ def format_zap_domain_telegram(
             lines.append(f"  <i>… +{len(actionable) - 6} more in zap/{esc(_safe_token(target['host']))}_results.json</i>")
     else:
         lines.append("  ✅ <i>No high/medium ZAP alerts detected.</i>")
+
+    if ai_summary:
+        lines.append("")
+        lines.append(f"🧠 <b>AI:</b> <i>{esc(ai_summary[:300])}</i>")
 
     return "\n".join(lines)
 
@@ -912,7 +974,23 @@ def run_stage(
 
         # Parse & triage ZAP report
         alerts, oos_alerts_dropped = _parse_zap_json(raw_report_path, scope_snap)
+
+        # Fail-safe: ZAP missing/errored/empty -> built-in read-only probe
+        fallback_used = False
+        zap_available = webcheck.tool_available(cfg, "zaproxy")
+        if not alerts or not zap_available or not res.ok:
+            fb = _fallback_alerts(base_url, cfg)
+            if fb:
+                fallback_used = True
+                alerts.extend(fb)
+                runner.log_event(
+                    "zap", host, "fallback",
+                    reason=("zap unavailable" if not zap_available else "zap empty/errored"),
+                    builtin_alerts=len(fb),
+                )
+
         triage = _summarize_triage(alerts)
+        ai_summary = _ai_triage_host(cfg, runner, program_name=program_name, host=host, triage=triage, run_dir=run_dir)
         ffuf_urls = _load_ffuf_context_count(run_dir, host)
         host_dur = round(time.time() - t_host, 2)
 
@@ -945,6 +1023,8 @@ def run_stage(
             "auth_status": auth_status,
             "stage4_urls_known": ffuf_urls,
             "zap_ok": res.ok,
+            "fallback_used": fallback_used,
+            "ai_summary": ai_summary,
             "duration_seconds": host_dur,
             "oos_alerts_dropped": oos_alerts_dropped,
             "risk_counts": triage["risk_counts"],
@@ -976,6 +1056,8 @@ def run_stage(
             "base_url": base_url,
             "zap_ok": res.ok,
             "auth_ready": auth_ready,
+            "fallback_used": fallback_used,
+            "ai_summary": ai_summary,
             "alerts_total": len(alerts),
             "actionable_alerts": actionable_count,
             "risk_counts": triage["risk_counts"],
@@ -1005,6 +1087,8 @@ def run_stage(
                 duration_s=host_dur,
                 index=idx,
                 total=len(eligible),
+                ai_summary=ai_summary,
+                fallback_used=fallback_used,
             )
             notifier.send_telegram(cfg, msg, parse_mode="HTML", runner=runner, stage="zap")
 

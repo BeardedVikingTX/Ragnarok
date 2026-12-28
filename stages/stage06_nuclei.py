@@ -46,7 +46,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from lib import ai
 from lib import notifier
+from lib import webcheck
 from lib.normalize import dedupe_urls, normalize_domain, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import (
@@ -57,6 +59,63 @@ from lib.schema import (
     nuclei_path,
     scope_policy_path,
 )
+
+
+def _fallback_findings(base_url: str, host: str, cfg: dict) -> list[NucleiFinding]:
+    """Map the read-only built-in webcheck probe into NucleiFinding objects,
+    used when nuclei is missing/errored/empty so the stage still reports real,
+    content-validated signal."""
+    out: list[NucleiFinding] = []
+    for item in webcheck.probe(base_url, cfg):
+        out.append(NucleiFinding(
+            template_id=f"ragnarok-builtin-{item['category']}",
+            template_path=None,
+            info_name=item["title"],
+            severity=item["severity"],
+            host=host,
+            matched_at=item.get("url"),
+            type="http",
+            matcher_name=item.get("category"),
+            extracted_results=[item["evidence"]] if item.get("evidence") else [],
+            tags=["builtin", "failsafe"],
+            timestamp=None,
+            raw={},
+            cve_ids=[],
+            cwe_ids=[],
+            cvss_score=None,
+            description=item.get("evidence"),
+            references=[],
+            source=item["source"],
+        ))
+    return out
+
+
+def _ai_triage_host(
+    cfg: dict, runner: Runner, *, program_name: str, host: str,
+    triage: dict[str, Any], run_dir: Path,
+) -> str:
+    """One cheap, ledger-gated AI brief over this host's actionable findings."""
+    if not ai.triage_enabled(cfg):
+        return ""
+    facts = {
+        "host": host,
+        "severity_counts": triage.get("severity_counts"),
+        "actionable": [
+            {"sev": f.get("severity"), "name": f.get("info_name"),
+             "tid": f.get("template_id"), "matched": f.get("matched_at")}
+            for f in triage.get("actionable_vulnerabilities", [])[:20]
+        ],
+        "cve_ids": triage.get("cve_ids", []),
+        "cwe_ids": triage.get("cwe_ids", []),
+    }
+    try:
+        res = ai.triage_asset(
+            cfg, runner, program_name=program_name, stage="nuclei",
+            tool="nuclei", asset=host, facts=facts, run_dir=run_dir,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    return (res or {}).get("one_line", "") if res else ""
 
 
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
@@ -657,12 +716,14 @@ def format_nuclei_domain_telegram(
     duration_s: float,
     index: int,
     total: int,
+    ai_summary: str = "",
+    fallback_used: bool = False,
 ) -> str:
     esc = notifier.escape_html
     c = triage["severity_counts"]
     actionable = triage["actionable_vulnerabilities"]
     total_findings = sum(c.values())
-    scan_badge = "OK" if nuclei_ok else "PARTIAL"
+    scan_badge = ("OK" if nuclei_ok else "PARTIAL") + (" • failsafe" if fallback_used else "")
 
     lines = [
         f"☢️ <b>RAGNAROK // NUCLEI STRIKE [{index}/{total}]</b>",
@@ -692,6 +753,10 @@ def format_nuclei_domain_telegram(
             lines.append(f"  <i>… +{len(actionable) - 6} more in nuclei/{esc(_safe_token(target['host']))}_results.json</i>")
     else:
         lines.append("  ✅ <i>No critical/high/medium vulnerabilities detected.</i>")
+
+    if ai_summary:
+        lines.append("")
+        lines.append(f"🧠 <b>AI:</b> <i>{esc(ai_summary[:300])}</i>")
 
     return "\n".join(lines)
 
@@ -801,7 +866,37 @@ def run_stage(
 
         # Parse, scope-filter, deduplicate & triage findings
         findings, kept_lines, oos_findings_dropped = _parse_nuclei_jsonl(raw_jsonl_path, scope_snap)
+
+        # Fail-safe: nuclei missing/errored/empty -> built-in read-only probe
+        fallback_used = False
+        nuclei_available = webcheck.tool_available(cfg, "nuclei")
+        if not findings or not nuclei_available or not res.ok:
+            fb = _fallback_findings(base_url, host, cfg)
+            if fb:
+                fallback_used = True
+                findings.extend(fb)
+                # Include fallback findings in the canonical JSONL contract so
+                # downstream stages see them like any other nuclei record.
+                for f in fb:
+                    kept_lines.append(json.dumps({
+                        "template-id": f.template_id,
+                        "info": {"name": f.info_name, "severity": f.severity,
+                                 "description": f.description, "tags": f.tags},
+                        "host": f.host,
+                        "matched-at": f.matched_at,
+                        "type": f.type,
+                        "matcher-name": f.matcher_name,
+                        "extracted-results": f.extracted_results,
+                        "source": webcheck.SOURCE,
+                    }))
+                runner.log_event(
+                    "nuclei", host, "fallback",
+                    reason=("nuclei unavailable" if not nuclei_available else "nuclei empty/errored"),
+                    builtin_findings=len(fb),
+                )
+
         triage = _summarize_triage(findings)
+        ai_summary = _ai_triage_host(cfg, runner, program_name=program_name, host=host, triage=triage, run_dir=run_dir)
         host_dur = round(time.time() - t_host, 2)
 
         for sev, count in triage["severity_counts"].items():
@@ -824,6 +919,8 @@ def run_stage(
             "oos_urls_dropped": oos_urls_dropped,
             "oos_findings_dropped": oos_findings_dropped,
             "nuclei_ok": res.ok,
+            "fallback_used": fallback_used,
+            "ai_summary": ai_summary,
             "duration_seconds": host_dur,
             "severity_counts": triage["severity_counts"],
             "cve_ids": triage["cve_ids"],
@@ -856,6 +953,8 @@ def run_stage(
             "degraded_root_only": degraded,
             "findings_total": len(findings),
             "actionable_vulnerabilities": actionable_count,
+            "fallback_used": fallback_used,
+            "ai_summary": ai_summary,
             "severity_counts": triage["severity_counts"],
             "cve_ids": triage["cve_ids"],
             "nuclei_ok": res.ok,
@@ -885,6 +984,8 @@ def run_stage(
                 duration_s=host_dur,
                 index=idx,
                 total=len(eligible),
+                ai_summary=ai_summary,
+                fallback_used=fallback_used,
             )
             notifier.send_telegram(cfg, msg, parse_mode="HTML", runner=runner, stage="nuclei")
 

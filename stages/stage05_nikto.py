@@ -62,7 +62,9 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urljoin
 
+from lib import ai
 from lib import notifier
+from lib import webcheck
 from lib.normalize import normalize_domain, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import (
@@ -650,6 +652,62 @@ def _confirm_finding(
     return "needs_manual_review", f"HTTP {status} captured — no confirmation rule defined for category '{category}'."
 
 
+def _fallback_findings(base_url: str, cfg: dict) -> list[NiktoFinding]:
+    """Map the read-only built-in webcheck probe into NiktoFinding objects.
+    Used when nikto is missing/errored/empty so the stage still captures real,
+    content-validated signal instead of nothing."""
+    out: list[NiktoFinding] = []
+    for item in webcheck.probe(base_url, cfg):
+        msg = item["title"] + (f" — {item['evidence']}" if item.get("evidence") else "")
+        out.append(NiktoFinding(
+            id=None,
+            method=item.get("method", "GET"),
+            url=item.get("url"),
+            msg=msg,
+            references=None,
+            severity=item["severity"],
+            category=item["category"],
+            is_potential_vuln=item["severity"] in ("high", "medium"),
+            cve_ids=[],
+            source=item["source"],
+            confirmation_status=item.get("confirmation_status", "confirmed"),
+            confirmation_evidence=item.get("evidence", ""),
+        ))
+    return out
+
+
+def _ai_triage_host(
+    cfg: dict, runner: Runner, *, program_name: str, host: str,
+    triage: dict[str, Any], meta: dict[str, Any], run_dir: Path,
+) -> str:
+    """One cheap, ledger-gated AI brief summarizing this host's confirmed +
+    needs-review findings. Returns a one-liner (or '' if AI is off/over budget)."""
+    if not ai.triage_enabled(cfg):
+        return ""
+    facts = {
+        "host": host,
+        "banner": meta.get("banner"),
+        "severity_counts": triage.get("severity_counts"),
+        "confirmed": [
+            {"cat": f.get("category"), "sev": f.get("severity"), "url": f.get("url"), "msg": (f.get("msg") or "")[:160]}
+            for f in triage.get("confirmed", [])[:15]
+        ],
+        "needs_manual_review": [
+            {"cat": f.get("category"), "sev": f.get("severity"), "url": f.get("url")}
+            for f in triage.get("needs_manual_review", [])[:15]
+        ],
+        "cve_ids": triage.get("cve_ids", []),
+    }
+    try:
+        res = ai.triage_asset(
+            cfg, runner, program_name=program_name, stage="nikto",
+            tool="nikto", asset=host, facts=facts, run_dir=run_dir,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    return (res or {}).get("one_line", "") if res else ""
+
+
 def _run_confirmation_pass(
     findings: list[NiktoFinding],
     base_url: str,
@@ -673,6 +731,19 @@ def _run_confirmation_pass(
     checked = 0
     out: list[NiktoFinding] = []
     for f in findings:
+        # Built-in webcheck findings are already content-validated. Keep their
+        # own status for high/medium; low/info follow the same rule as any
+        # low/info finding (hardening bucket only, not "confirmed").
+        if getattr(f, "source", None) == webcheck.SOURCE:
+            if f.severity not in ("high", "medium"):
+                f.confirmation_status = "not_applicable"
+            else:
+                if not getattr(f, "confirmation_status", None):
+                    f.confirmation_status = "confirmed"
+                if not getattr(f, "confirmation_evidence", None):
+                    f.confirmation_evidence = "Built-in read-only probe (content-validated)."
+            out.append(f)
+            continue
         if f.severity not in ("high", "medium"):
             f.confirmation_status = "not_applicable"
             out.append(f)
@@ -864,6 +935,8 @@ def format_nikto_domain_telegram(
     duration_s: float,
     index: int,
     total: int,
+    ai_summary: str = "",
+    fallback_used: bool = False,
 ) -> str:
     esc = notifier.escape_html
     counts = triage["severity_counts"]
@@ -882,7 +955,8 @@ def format_nikto_domain_telegram(
     lines = [
         f"🛡️ <b>RAGNAROK // NIKTO AUDIT [{index}/{total}]</b>",
         f"🎯 <b>Target:</b> <code>{esc(program_name)}</code>",
-        f"🌐 <b>Domain:</b> <code>{esc(target['host'])}</code>  <i>({duration_s:.1f}s • {scan_badge})</i>",
+        f"🌐 <b>Domain:</b> <code>{esc(target['host'])}</code>  <i>({duration_s:.1f}s • {scan_badge}"
+        + (" • failsafe" if fallback_used else "") + ")</i>",
         f"📡 <b>Response:</b> HTTP <code>{esc(http_status)}</code> • Server: <code>{esc(str(banner)[:60])}</code>",
         "",
         "<b>ᚠ CONFIRMATION-FIRST TRIAGE</b>",
@@ -931,6 +1005,10 @@ def format_nikto_domain_telegram(
     if false_positive:
         lines.append("")
         lines.append(f"  ⚪ <i>{len(false_positive)} raw Nikto match(es) demoted to likely false positive after live re-check (see results.json).</i>")
+
+    if ai_summary:
+        lines.append("")
+        lines.append(f"🧠 <b>AI:</b> <i>{esc(ai_summary[:300])}</i>")
 
     return "\n".join(lines)
 
@@ -1029,6 +1107,24 @@ def run_stage(
 
         # Parse & classify findings (even on partial/maxtime exit)
         findings, meta = _parse_nikto_json(raw_json_path)
+
+        # Fail-safe: if nikto is missing, errored, or produced nothing, fall
+        # back to the read-only built-in probe so the stage still captures
+        # real, content-validated signal rather than an empty result.
+        fallback_used = False
+        nikto_available = webcheck.tool_available(cfg, "nikto")
+        if not findings or not nikto_available or not res.ok:
+            fb = _fallback_findings(base_url, cfg)
+            if fb:
+                fallback_used = True
+                findings.extend(fb)
+                runner.log_event(
+                    "nikto", host, "fallback",
+                    reason=("nikto unavailable" if not nikto_available
+                            else "nikto empty/errored"),
+                    builtin_findings=len(fb),
+                )
+
         triage = _summarize_triage(findings)
 
         # Confirmation pass: re-verify high/medium findings with one safe,
@@ -1048,6 +1144,12 @@ def run_stage(
         triage["needs_manual_review"] = by_status["needs_manual_review"]
         triage["likely_false_positive"] = by_status["likely_false_positive"]
         triage["not_checked"] = by_status["not_checked"]
+
+        # Per-host AI triage brief (cheap, ledger-gated) over the triaged buckets
+        ai_summary = _ai_triage_host(
+            cfg, runner, program_name=program_name, host=host,
+            triage=triage, meta=meta, run_dir=run_dir,
+        )
 
         ffuf_urls = _load_ffuf_context_count(run_dir, host)
         host_dur = round(time.time() - t_host, 2)
@@ -1086,6 +1188,8 @@ def run_stage(
             "stage2_webserver": target.get("webserver"),
             "stage4_urls_known": ffuf_urls,
             "nikto_ok": res.ok,
+            "fallback_used": fallback_used,
+            "ai_summary": ai_summary,
             "nikto_banner": meta.get("banner"),
             "nikto_ip": meta.get("ip") or target.get("host_ip"),
             "nikto_port": meta.get("port"),
@@ -1126,6 +1230,8 @@ def run_stage(
             "confirmed": confirmed_count,
             "needs_manual_review": needs_review_count,
             "likely_false_positive": false_positive_count,
+            "fallback_used": fallback_used,
+            "ai_summary": ai_summary,
             "severity_counts": triage["severity_counts"],
             "cve_ids": triage["cve_ids"],
             "results_json": str(results_json_path),
@@ -1155,6 +1261,8 @@ def run_stage(
                 duration_s=host_dur,
                 index=idx,
                 total=len(eligible),
+                ai_summary=ai_summary,
+                fallback_used=fallback_used,
             )
             notifier.send_telegram(cfg, msg, parse_mode="HTML", runner=runner, stage="nikto")
 

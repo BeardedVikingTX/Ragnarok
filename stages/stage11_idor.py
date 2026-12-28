@@ -43,6 +43,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from lib import ledger, notifier
+from lib import crt, findings_io, page_inventory
 from lib.normalize import dedupe_urls, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import ARTIFACTS
@@ -344,6 +345,7 @@ def _aggregate_url_inventory(run_dir: Path, host: str, base_url: str) -> tuple[l
         "nuclei": _load_nuclei_urls(run_dir, host),
         "nikto":  _load_nikto_urls(run_dir, host),
         "zap":    _load_zap_urls(run_dir, host),
+        "site_mapping": page_inventory.load_site_mapping_urls(run_dir, host),
     }
     all_urls: list[str] = []
     for u in by_source.values(): all_urls.extend(u)
@@ -692,6 +694,7 @@ def _ai_classify_finding(cfg: dict, runner: Runner, finding: dict, ai_state: dic
         f"Test PII:     {finding.get('evidence', {}).get('test_pii')}\n"
         f"Test response snippet (240 chars):\n"
         f"{(finding.get('evidence', {}).get('injected', {}).get('body_snippet') or '')[:240]}\n\n"
+        "Weigh the detection indicators above against the intended effect of the payload; only mark is_true_positive true if the evidence genuinely matches the expected exploit behavior for this vulnerability class.\n\n"
         "Return JSON ONLY:\n"
         '{"is_true_positive": true|false, "confidence": "high"|"medium"|"low", '
         '"cwe": "CWE-639", '
@@ -892,7 +895,8 @@ def _format_telegram_summary(run_dir, findings, hosts_processed, duration_s) -> 
             lines.append(f"▶ <code>{url_clean}</code>")
             lines.append(f"   💉 <code>{param}: {orig} → {mutated}</code>")
             lines.append(f"   👤 <b>PII leaked:</b> {pii_line}")
-            lines.append(f"   🏷 {crt} • {cwe} • {conf} • {sev}")
+            crt_disp = esc(str(f.get("classification", {}).get("crt_display") or ""))
+            lines.append(f"   🏷 {crt} • {cwe} • CRT: {crt_disp} • {conf}")
             lines.append(f"   💰 {esc(rew_str)}")
         if len(group) > 15:
             lines.append(f"   <i>... +{len(group) - 15} more in artifacts</i>")
@@ -1192,9 +1196,7 @@ def _scan_host(
 
     # Attach reward estimates
     for f in findings:
-        f["estimated_reward"] = _estimate_reward(
-            scope_snap, (f.get("classification") or {}).get("severity")
-        )
+        crt.enrich_finding(f, scope_snap)
 
     return findings, {
         "pages_scanned": pages_scanned,
@@ -1296,6 +1298,8 @@ def run_stage(runner: Runner, live_scope_path: Path, run_dir: Path,
 
         _write_host_artifact(out_path, host, base_url, stats, host_findings, stats["url_sources"])
 
+        # Step 5: persist real findings grouped by CWE -> idor/<CWE>.json
+        findings_io.save_by_cwe(run_dir, "idor", host_findings)
         hosts_processed += 1
         total_mutations += stats["mutations_sent"]
         total_id_params += stats["id_params_tested"]
