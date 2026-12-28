@@ -1,0 +1,772 @@
+# =============================================================================
+# Ragnarök — Configuration
+# Valhalla Security Labs
+#
+# THIS FILE IS COMMITTED TO A PUBLIC REPO. It contains ZERO secrets and ZERO
+# personal identity data. Every secret-shaped field below is written as
+# ${values.<path.to.key>} — a placeholder that ragnarok.py's config loader
+# resolves at runtime against values.yaml (preferred) or values.json
+# (fallback), whichever exists in paths_bootstrap.app_config_dir. Neither
+# values file is ever committed — both are listed in .gitignore. See
+# values.yaml.example for the schema you copy, rename to values.yaml, and
+# fill in for real.
+#
+# Resolution order for every ${values.X} token:
+#   1. ~/.config/ragnarok/values.yaml   (preferred — comments survive)
+#   2. ~/.config/ragnarok/values.json   (fallback)
+#   3. matching environment variable, if the key defines one (see each
+#      section's `*_env` note)
+#   4. unresolved -> that feature auto-disables (never hard-crashes the whole
+#      pipeline) unless the field is marked `required: true` below, in which
+#      case ragnarok.py refuses to start that feature and says exactly which
+#      value is missing and which command sets it.
+#
+# Principles baked into these defaults:
+#   1. No stage runs at full aggression by default. You're scanning real bug
+#      bounty targets from a residential IP. Rate-limit or lose access.
+#   2. Every path is overridable. Nothing hardcoded in stages/*.py.
+#   3. Every timeout is explicit. No silent hangs.
+#   4. Artifacts are per-host, per-stage, in a timestamped run dir.
+#   5. --services runs in CANONICAL order, never the order you typed.
+#      Canonical: scope -> httpx -> nmap -> ffuf -> nikto -> nuclei -> zap
+#                 -> sqli -> ssrf -> xss -> idor -> rce
+#   6. Secrets and PII NEVER live in this file. Full stop.
+# =============================================================================
+
+schema_version: "3.0"
+
+meta:
+  project: "Ragnarok"
+  codename: "Ragnarök"
+  org: "Valhalla Security Labs"
+  config_schema_doc: "See values.yaml.example for the companion secrets schema."
+
+# -----------------------------------------------------------------------------
+# Where Ragnarok's own runtime state lives — values file, secrets ledger,
+# run history. NEVER point this inside the repo.
+# -----------------------------------------------------------------------------
+paths_bootstrap:
+  app_config_dir: "~/.config/ragnarok"     # overridable via RAGNAROK_CONFIG_DIR
+  values_filename_yaml: "values.yaml"
+  values_filename_json: "values.json"
+  ledger_filename: "ledger.json"
+
+# -----------------------------------------------------------------------------
+# HUD / GUI — the live terminal dashboard. All cosmetic; disabling it never
+# changes scan behavior (plain timestamped logging is used instead).
+# -----------------------------------------------------------------------------
+hud:
+  enabled: auto            # auto | true | false  (--no-hud forces false)
+  animations: true         # boot banner reveal + per-stage spinners
+  refresh_per_second: 12   # live redraw rate (lowered automatically on tiny terminals)
+  boot_animation: true     # animated banner on startup
+  color: true              # false = monochrome (respects NO_COLOR env too)
+  show_findings_counts: true   # read <stage>_result.json to show live finding tallies
+  show_eta: true           # project remaining time from completed-stage averages
+  theme: "valhalla"        # valhalla | mono
+
+# -----------------------------------------------------------------------------
+# Orchestrator — how the pipeline itself behaves around stage failures and
+# retries. (Per-tool retry/self-adjust lives inside lib/runner.py + stages.)
+# -----------------------------------------------------------------------------
+orchestrator:
+  # abort         -> any stage failure stops the whole run (old behavior)
+  # continue      -> a failed stage is recorded and the pipeline moves on
+  # dependency    -> continue UNLESS the failed stage is a dependency of a
+  #                  later requested stage (scope/httpx), which always aborts
+  on_stage_error: "dependency"
+  stage_retries: 0          # orchestration-level re-runs of a failed stage (0 = off)
+  retry_backoff_seconds: 5  # base backoff; grows linearly per attempt
+  # Stages whose failure must always abort (everything downstream needs them).
+  critical_stages: ["scope", "httpx"]
+
+# -----------------------------------------------------------------------------
+# Execution profiles — one flag (--profile <name> or profile.active below)
+# scales rate limits, timeouts, and aggression across EVERY stage at once,
+# instead of hand-tuning ten sections before each run.
+# -----------------------------------------------------------------------------
+profile:
+  active: "balanced"     # stealth | balanced | aggressive | custom
+
+  stealth:
+    description: "Residential IP, long overnight run, zero WAF attention."
+    rate_multiplier: 0.5
+    nmap_timing: "T2"
+    nikto_evasion: ""
+    zap_threads_per_host: 1
+
+  balanced:
+    description: "Default. Safe on most programs without a published rate limit."
+    rate_multiplier: 1.0
+    nmap_timing: "T4"
+    nikto_evasion: ""
+    zap_threads_per_host: 2
+
+  aggressive:
+    description: "Only for programs that explicitly publish a high rate limit,
+      or your own infra. Expect WAF attention."
+    rate_multiplier: 2.0
+    nmap_timing: "T4"
+    nikto_evasion: ""
+    zap_threads_per_host: 4
+
+# -----------------------------------------------------------------------------
+# HTTP request headers + User-Agent handling — applied to every
+# httpx/ffuf/katana/nikto/nuclei/zap call. Static program-required headers go
+# here (non-secret ones only). The active bug-bounty-platform research header
+# (see `bbp:`) and any auth headers (see `auth:`) are injected automatically
+# at runtime by lib/runner.py.
+# -----------------------------------------------------------------------------
+http:
+  # Primary User-Agent. If user_agent_rotation.enabled is true, lib/runner.py
+  # cycles through the pool below instead (per-host, deterministic) to mimic
+  # ordinary human browser traffic. Keep a real, current UA string.
+  user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+  user_agent_rotation:
+    enabled: false
+    strategy: "per_host"     # per_host | per_request  (per_host is quieter)
+    agents:
+      - "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+      - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0 Safari/537.36"
+      - "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15"
+      - "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0"
+
+  headers:
+    # The User-Agent above is injected automatically; do not duplicate it here.
+    # Static, non-secret, program-required headers go here, e.g.:
+    # X-Program-Scope-Token: public-scope-id-123
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+    Accept-Language: "en-US,en;q=0.9"
+
+  connect_timeout_seconds: 10
+  read_timeout_seconds: 30
+  max_redirects: 5
+  verify_tls: true
+  verify_tls_allow_self_signed_hosts: []
+
+# -----------------------------------------------------------------------------
+# Paths
+# -----------------------------------------------------------------------------
+paths:
+  seclists: /usr/share/seclists
+
+  wordlists:
+    ffuf_dirs: /usr/share/seclists/Discovery/Web-Content/raft-large-directories.txt
+    ffuf_files: /usr/share/seclists/Discovery/Web-Content/raft-large-files.txt
+    ffuf_common: /usr/share/seclists/Discovery/Web-Content/common.txt
+    params: /usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt
+    subdomains: /usr/share/seclists/Discovery/DNS/subdomains-top1million-110000.txt
+
+  runs_dir: ./runs
+  apk_workdir: ./runs/_apk_work
+  reports_dir: ./reports
+
+# -----------------------------------------------------------------------------
+# Tool binaries — override if not on PATH or you keep a custom build.
+# -----------------------------------------------------------------------------
+tools:
+  subfinder: subfinder
+  amass: amass
+  dnsx: dnsx
+  httpx: httpx-toolkit
+  nmap: nmap
+  ffuf: ffuf
+  katana: katana
+  nikto: nikto
+  nuclei: nuclei
+  zaproxy: zaproxy
+  sqlmap: sqlmap
+  # APK Auditor stage
+  apktool: apktool
+  jadx: jadx
+  adb: adb
+  mobsf: mobsf          # optional — only used if apk.mobsf.enabled is true
+
+# -----------------------------------------------------------------------------
+# Rate limiting & concurrency — scaled by profile.active.rate_multiplier.
+# -----------------------------------------------------------------------------
+rate:
+  httpx_threads: 50
+  httpx_rate_limit: 100
+
+  ffuf_threads: 40
+  ffuf_rate_limit: 100
+
+  nuclei_concurrency: 25
+  nuclei_bulk_size: 25
+  nuclei_rate_limit: 100
+
+  nmap_timing: T4             # overridden by profile.active.nmap_timing
+  nmap_max_retries: 2
+
+  zap_threads_per_host: 2     # overridden by profile.active.zap_threads_per_host
+  zap_delay_ms: 0
+
+  sqli_rate_limit_seconds: 1.0
+  sqli_ai_rate_limit_seconds: 1.0
+  ssrf_rate_limit_seconds: 1.0
+  xss_rate_limit_seconds: 1.0
+  idor_rate_limit_seconds: 1.0
+  rce_rate_limit_seconds: 1.0
+
+  global_max_concurrent_hosts: 3   # how many hosts any one stage processes in parallel
+
+# -----------------------------------------------------------------------------
+# Authentication — generic authenticated-scanning support shared across
+# httpx/ffuf/katana/nuclei/zap/sqli, independent of ZAP's own form-auth
+# (zap.authentication below is ZAP-specific and more capable for that one
+# tool; this section is for carrying ONE session across everything else).
+# All credential material resolves from values.yaml [auth].
+# -----------------------------------------------------------------------------
+auth:
+  enabled: false
+  mode: "none"          # none | cookie | bearer_token | basic | oauth_client_credentials
+
+  cookie:
+    # Cookie string itself: ${values.auth.cookie.value} — never here.
+    cookie_jar_path: "./runs/_auth/session.cookiejar"
+    refresh:
+      enabled: false
+      login_url: ""                     # non-secret; the endpoint, not the creds
+      method: "POST"
+      # credentials resolve from values.yaml [auth.cookie] (username/password)
+
+  bearer_token:
+    header_name: "Authorization"
+    header_prefix: "Bearer "
+    # token itself: ${values.auth.bearer_token.token}
+    refresh:
+      enabled: false
+      token_url: ""
+      # client_id/client_secret: ${values.auth.bearer_token.*}
+
+  basic:
+    # username/password: ${values.auth.basic.*}
+    realm_hint: ""
+
+  oauth_client_credentials:
+    token_url: ""
+    scope: ""
+    # client_id/client_secret: ${values.auth.oauth_client_credentials.*}
+    cache_token: true
+    cache_path: "./runs/_auth/oauth_token.json"
+
+  # Safety: auth material is injected per-request by lib/runner.py and is
+  # NEVER written to events.jsonl, ragnarok.log, or any stage artifact.
+  redact_in_logs: true
+
+# -----------------------------------------------------------------------------
+# AI integration (Claude)
+# -----------------------------------------------------------------------------
+ai:
+  enabled: auto                      # auto | true | false  (overridden by --ai)
+  provider: anthropic
+  model: "claude-sonnet-5-6"
+
+  api_key_env: "ANTHROPIC_API_KEY"   # checked before values.yaml, per resolution order
+  # api_key itself: ${values.ai.api_key}   (set via --set-ai-api <key>)
+  required: false                    # AI is an enhancement, never a hard dependency
+
+  pricing:
+    input_per_mtok: 2.00
+    output_per_mtok: 10.00
+
+  balance:
+    full_mode_threshold: 10.00
+    warn_threshold: 5.00
+    disable_threshold: 0.00
+
+  max_tokens_per_call: 4096
+  max_calls_per_run: 200
+  request_timeout_seconds: 60
+  retry_attempts: 2
+
+  manual_confirmation:
+    enabled: true
+    max_iterations: 12
+    require_differential_evidence: true
+    probe_surfaces:
+      - url_query_params
+      - form_fields
+      - json_body_fields
+      - headers
+      - cookies
+
+  exploitation_loop:
+    enabled: false        # opt-in; hooked from stage08_sqli.py (and future stages)
+    max_iterations: 15
+    max_cost_usd: 1.00
+    timeout_seconds: 900
+    dump_row_limit: 5
+    pii_fields_of_interest:
+      - email
+      - password_hash
+      - phone
+      - ssn
+      - address
+      - api_key
+      - session_token
+      - credit_card
+
+    blocklist:
+      sql_patterns:
+        - "DROP TABLE"
+        - "DROP DATABASE"
+        - "TRUNCATE"
+        - "DELETE FROM"
+        - "UPDATE "
+        - "INSERT INTO "
+        - "ALTER TABLE"
+        - "xp_cmdshell"
+        - "EXEC "
+        - "EXECUTE "
+      sqlmap_flags:
+        - "--os-shell"
+        - "--os-pwn"
+        - "--os-cmd"
+        - "--os-smbrelay"
+        - "--sql-shell"
+        - "--file-write"
+        - "--file-read"
+        - "--reg-read"
+        - "--reg-add"
+        - "--reg-del"
+        - "--risk=3"
+      host_patterns:
+        - "127.0.0.1"
+        - "localhost"
+        - "10."
+        - "192.168."
+        - "172.16."
+      command_patterns:
+        - "rm -rf"
+        - "mkfs"
+        - "dd if="
+        - "chmod 777"
+        - "&&"
+        - "|"
+        - ">"
+        - ";"
+
+  system_prompt_version: "v1"   # bump if you edit the exploitation-loop system prompt
+
+# -----------------------------------------------------------------------------
+# Telegram notifications
+# -----------------------------------------------------------------------------
+telegram:
+  enabled: auto
+  # bot_token / chat_id: ${values.telegram.bot_token} / ${values.telegram.chat_id}
+  required: false
+  notify_on:
+    - confirmed_sqli
+    - confirmed_ssrf
+    - confirmed_xss
+    - confirmed_idor
+    - confirmed_rce
+    - high_confidence_nuclei
+    - new_live_host
+    - ai_balance_warning
+    - run_complete
+    - run_error
+  max_message_chars: 3500
+  request_timeout_seconds: 10
+  parse_mode: "Markdown"
+
+# -----------------------------------------------------------------------------
+# Bug bounty platform (BBP) research headers
+# -----------------------------------------------------------------------------
+bbp:
+  platforms:
+    hackerone:
+      header: "X-HackerOne-Research"
+      label: "HackerOne"
+    bugcrowd:
+      header: "X-Bugcrowd-Research"
+      label: "Bugcrowd"
+    intigriti:
+      header: "X-Intigriti-Research"
+      label: "Intigriti"
+    yeswehack:
+      header: "X-YesWeHack-Research"
+      label: "YesWeHack"
+    # "custom": --set-bbp-custom <name> <header-name> writes
+    # values.yaml [bbp].custom_header / .custom_username directly.
+
+  # active platform + username: ${values.bbp.active_platform} / ${values.bbp.username}
+  require_active_platform: false   # if false, tools run with no research header when unset
+
+# -----------------------------------------------------------------------------
+# Program-specific scope & rewards (per-target program.json, NOT this file)
+# -----------------------------------------------------------------------------
+program:
+  enabled: false
+  file: ""                 # e.g. "./programs/valhalla_h1.program.json"
+  enforce_scope: true       # refuse to touch a host not in program.in_scope
+  enforce_out_of_scope_block: true
+  inject_program_headers: true
+  pass_focus_areas_to_ai: true
+  md_to_json_converter:
+    enabled: true
+    input_md: ""
+    output_json: ""
+
+# -----------------------------------------------------------------------------
+# Outbound mail (test-account registration / inbox verification)
+# -----------------------------------------------------------------------------
+mail:
+  enabled: auto
+  # host / username / password: ${values.mail.host} / ${values.mail.username} / ${values.mail.password}
+  required: false
+  imap:
+    port: 993
+    use_ssl: true
+  pop3:
+    port: 995
+    use_ssl: true
+  smtp:
+    port: 465
+    use_ssl: true
+  connect_timeout_seconds: 15
+  verification_poll_interval_seconds: 10
+  verification_poll_timeout_seconds: 180
+
+  # Test-account identity used when Ragnarok registers on in-scope targets for
+  # authenticated scanning. ONLY avatar_path is non-sensitive. full_name,
+  # phone, dob, and address resolve from values.yaml [identity] — never here.
+  identity:
+    avatar_path: "ragnarok_logo.jpeg"
+    alias: "RAGNAROK"
+
+# -----------------------------------------------------------------------------
+# Reporting — turns confirmed findings into submittable write-ups.
+# -----------------------------------------------------------------------------
+reporting:
+  enabled: true
+  auto_generate_on_confirmed: true
+  format: "markdown"          # markdown | json | both
+  template_dir: "./templates/reports"
+  redact_pii_in_reports: true
+  include_repro_commands: true
+  include_program_reward_estimate: true
+
+# -----------------------------------------------------------------------------
+# Stage-specific configuration
+# -----------------------------------------------------------------------------
+
+subfinder:
+  flags:
+    - -all
+    - -recursive
+    - -silent
+  timeout_per_wildcard: 900
+
+scope:
+  amass:
+    enabled: false
+  dns_bruteforce:
+    enabled: false
+    min_subdomains_to_skip: 20
+  dedupe_case_insensitive: true
+  flag_suspect_hosts: true
+
+httpx:
+  live_status_codes:
+    - 200
+    - 201
+    - 204
+    - 301
+    - 302
+    - 307
+    - 308
+    - 401
+    - 403
+  flags:
+    - -status-code
+    - -title
+    - -tech-detect
+    - -web-server
+    - -cdn
+    - -cname
+    - -ip
+    - -tls-grab
+    - -favicon
+    - -follow-redirects
+    - -probe
+  output_format: jsonl
+  inject_auth: true
+  inject_bbp_header: true
+
+nmap:
+  tier1:
+    timing: T4
+    max_retries: 2
+    top_ports: 1000
+    scripts:
+      - http-waf-detect
+      - http-waf-fingerprint
+      - http-methods
+      - ssl-cert
+  tier2:
+    enabled: false
+    hosts: []
+    timing: T2
+    scan_delay: "200ms"
+    max_retries: 1
+    fragment: false
+    decoy: false
+    source_port: false
+    data_length: 0
+  cache_by_ip: true
+  output_format: xml
+  # Diagnostic: nmap needs raw-socket privileges for SYN-style (-sS) scans.
+  # A uniform fast "exit 1" with empty output across every host usually
+  # means the binary lacks CAP_NET_RAW, not that targets are unreachable.
+  require_privileged_scan: false   # false = fall back to -sT (connect scan) automatically
+  privilege_fallback_scan_type: "-sT"
+
+ffuf:
+  match_codes: "200,204,301,302,307,308,401,403"
+  auto_calibrate: true
+  filter_size: 0
+  filter_codes: "404"
+  recursion: true
+  recursion_depth: 2
+  inject_auth: true
+  inject_bbp_header: true
+  crawl:
+    enabled: true
+    depth: 3
+    max_urls_per_host: 500
+    flags:
+      - -jc
+      - -kf
+  fail_fast_on_repeat_timeout: true
+
+nikto:
+  tuning: "123456789"
+  maxtime: "10m"
+  pause: 0
+  timeout: 10
+  user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+  evasion: ""
+  follow_redirects: false
+  output_format: json
+  inject_auth: true
+
+nuclei:
+  severity: "low,medium,high,critical"
+  exclude_tags:
+    - dos
+    - fuzz
+  request_timeout: 10
+  retries: 1
+  flags:
+    - -stats
+    - -silent
+  omit_raw: true
+  follow_redirects: false
+  tags: []
+  templates: []
+  output_format: jsonl
+  inject_auth: true
+  inject_bbp_header: true
+  templates_dir: "~/nuclei-templates"
+  auto_update_templates: false
+
+zap:
+  authentication:
+    enabled: false
+    method: "form"
+    login_page_url: ""
+    login_request_data: "username={%username%}&password={%password%}"
+    username_parameter: "username"
+    password_parameter: "password"
+    logged_in_regex: "Logout|Sign Out|Dashboard"
+    logged_out_regex: "Login|Sign In"
+    # username/password: ${values.zap_auth.username} / ${values.zap_auth.password}
+    credentials_verified: false
+  spider:
+    max_duration_minutes: 5
+    max_depth: 5
+    max_children: 0
+  ajax_spider:
+    enabled: true
+    max_duration_minutes: 3
+    browser: "chrome-headless"
+  passive_wait:
+    max_duration_minutes: 10
+  active_scan:
+    enabled: true
+    policy: "Default Policy"
+    max_duration_minutes: 30
+    max_rule_duration_minutes: 5
+  output_format: json
+  fail_loud_on_error: true
+
+sqli:
+  payloads_file: "payloads/sqli_payloads.json"
+  rate_limit_seconds: 1.0
+  max_requests_per_host: 200
+  max_pages_per_host: 50
+  request_timeout: 10
+  allow_destructive: false
+  inject_auth: true
+  require_url_inventory: true
+
+# NOTE: in the old BB_Run config this block was accidentally indented UNDER
+# `sqli:`, so cfg["xss"] did not exist. It is now a proper top-level stage key.
+ssrf:
+  payloads_file: "payloads/ssrf_payloads.json"
+  patterns_file: "payloads/ssrf_patterns.py"
+  rate_limit_seconds: 1.0
+  max_requests_per_host: 400
+  max_pages_per_host: 50
+  request_timeout: 10
+  allow_destructive: false
+  inject_auth: true
+  require_url_inventory: true
+  # Out-of-band (OAST) / canary callback detection. Blind SSRF can only be
+  # confirmed with a collaborator you control. Leave disabled until you set one.
+  allow_oast: false
+  oast_domain: ""                 # e.g. "abc123.oast.pro" / interactsh / burpcollaborator
+  canary_token: ""                # optional correlation token embedded in payloads
+  detect_inband_reflection: true  # confirm reflected SSRF without a collaborator
+
+xss:
+  payloads_file: "payloads/xss_payloads.json"
+  rate_limit_seconds: 1.0
+  max_requests_per_host: 400        # higher — tier-0 canaries are cheap, tier-1 bounded
+  max_pages_per_host: 50
+  request_timeout: 10
+  allow_destructive: false           # no state-modifying payloads in current library
+  inject_auth: true
+  require_url_inventory: true
+  scan_dom_xss: true                 # static (source x sink) scan on each page
+
+idor:
+  payloads_file: "payloads/idor_payloads.json"
+  rate_limit_seconds: 1.0
+  max_requests_per_host: 500         # mutations are cheap GETs; higher than SQLi
+  max_pages_per_host: 100            # IDOR lives on discovered pages — allow more
+  request_timeout: 10
+  inject_auth: true                  # IDOR requires auth to be meaningful — set cfg.auth.*
+  require_url_inventory: true
+  tier0_signal_threshold: 0.2        # tier-1 fires if tier-0 produced any real diff
+
+rce:
+  payloads_file: "payloads/rce_payloads.json"
+  rate_limit_seconds: 1.0
+  max_requests_per_host: 500
+  max_pages_per_host: 50
+  request_timeout: 10
+  allow_destructive: false           # tier-2 (deser + reverse shell) — never true on live targets
+  allow_oast: false                  # Log4Shell requires external collaborator
+  oast_domain: ""                    # e.g. "abc123.burpcollaborator.net"
+  inject_auth: true
+  require_url_inventory: true
+  timing_delay_seconds: 3            # shortens `sleep 5` → `sleep 3` for speed (optional)
+  tier0_max_payloads_per_case: 8     # cap payloads per tier-0 case (0 = no cap)
+
+# -----------------------------------------------------------------------------
+# Experimental stages (13-15) — implemented incrementally. Each stays disabled
+# and self-skips until its stage module ships a run_stage(). Safe to leave as-is.
+# -----------------------------------------------------------------------------
+bizlogic:
+  enabled: false
+  payloads_file: "payloads/business_logic_flaw_payloads.json"
+  rate_limit_seconds: 1.0
+  request_timeout: 10
+  inject_auth: true
+
+bfla:
+  enabled: false
+  payloads_file: "payloads/bfla_payloads.json"
+  rate_limit_seconds: 1.0
+  request_timeout: 10
+  inject_auth: true
+
+oauth:
+  enabled: false
+  payloads_file: "payloads/oath_miconsiguration_payloads.json"
+  rate_limit_seconds: 1.0
+  request_timeout: 10
+  inject_auth: true
+
+# -----------------------------------------------------------------------------
+# APK Auditor stage (mobile app analysis)
+# -----------------------------------------------------------------------------
+apk:
+  enabled: false
+  static_analysis:
+    decompile_with: apktool
+    scan_for:
+      - hardcoded_secrets
+      - insecure_storage
+      - exported_components
+      - cleartext_traffic
+      - weak_crypto
+      - debuggable_flag
+      - backup_allowed_flag
+  dynamic_analysis:
+    enabled: false
+    device_serial: ""
+  mobsf:
+    enabled: false
+    api_url: "http://127.0.0.1:8000"
+    # api_key: ${values.mobsf.api_key}
+  max_apk_size_mb: 500
+
+# -----------------------------------------------------------------------------
+# Timeouts (seconds) — per stage, per host where applicable.
+# -----------------------------------------------------------------------------
+timeouts:
+  scope: 900
+  httpx: 1800
+  nmap: 1800
+  ffuf: 1800
+  katana: 900
+  nikto: 1200
+  nuclei: 1800
+  zap: 3600
+  sqli: 900
+  sqli_ai_loop: 900
+  ssrf: 1200
+  xss: 1200
+  idor: 1200
+  rce: 1800
+  bizlogic: 1200
+  bfla: 1200
+  oauth: 1200
+  apk_static: 600
+  apk_dynamic: 1200
+  ai_call: 60
+  telegram: 10
+  mail_verification: 180
+  auth_token_refresh: 30
+
+# -----------------------------------------------------------------------------
+# Output / logging
+# -----------------------------------------------------------------------------
+logging:
+  event_log: events.jsonl
+  human_log: ragnarok.log
+  level: INFO
+  redact_secrets: true
+  redact_patterns:
+    - "sk-ant-[A-Za-z0-9\\-_]+"
+    - "[0-9]{6,}:[A-Za-z0-9_\\-]{30,}"
+
+# -----------------------------------------------------------------------------
+# Safety rails
+# -----------------------------------------------------------------------------
+safety:
+  deny_cidrs:
+    - 127.0.0.0/8
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 169.254.0.0/16
+  max_consecutive_errors: 25
+  ai_scope_lock: true
+  dry_run: false
