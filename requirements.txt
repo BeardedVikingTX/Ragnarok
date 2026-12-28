@@ -1,0 +1,16 @@
+# Ragnarok | Valhalla Security Labs
+# Core dependencies for offline data-model and configuration validation.
+# Tested locally with Python 3.12, Pydantic 2.13.4 and PyYAML 6.0.3.
+# Supported ranges below are not a complete lockfile or a claim that every
+# version in the range has been tested.
+#
+# This is deliberately NOT an installation manifest for the live assessment
+# pipeline, optional external services, or third-party scanning executables.
+# Keep those separately controlled and reviewed before public distribution.
+rich>=13.0,<15.0
+pydantic>=2.0,<3.0
+PyYAML>=6.0,<7.0
+
+# --- Optional (secret storage hardening — not required for plaintext default) ---
+# keyring        # values_store.backend: keyring  (OS keychain)
+# cryptography   # values_store.backend: encrypted (Fernet at-rest)

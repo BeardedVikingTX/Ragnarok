@@ -1,0 +1,165 @@
+{
+  "metadata": {
+    "name": "Ragnarok IDOR Test Library",
+    "author": "BeardedVikingTX | Bearded Viking",
+    "company": "Valhalla Security Labs",
+    "version": "1.0.0",
+    "category": "Insecure Direct Object Reference Detection",
+    "classification": "Defensive QA & Regression Audit",
+    "execution_mode": "controlled_staging_and_offline_audit",
+    "schema_version": "1.0",
+    "source": "https://github.com/swisskyrepo/PayloadsAllTheThings",
+    "description": "IDOR is mutation-strategy based, not payload-string based. Each test_case describes a mutation strategy (numeric ±1, UUID zero, etc.) and how to verify the response. Actual mutation values are generated per-value at runtime by idor_patterns.generate_id_mutations().",
+    "changelog": [
+      {"version": "1.0.0", "note": "Initial library — numeric, UUID, hash, email, base64 strategies"}
+    ]
+  },
+  "safety": {
+    "network_requests": true,
+    "database_modifications": false,
+    "external_callbacks": false,
+    "authentication_attempts": false,
+    "state_modifying_requests": false,
+    "read_only_methods": ["GET"],
+    "note": "IDOR testing is read-only. All mutations are GET requests (URL params) or GET-like form submissions. No PUT/POST/DELETE mutation testing in this library."
+  },
+  "verification_rules": {
+    "confidence_levels": {
+      "high": "Mutated response returns HTTP 200 AND contains new PII (email/phone/SSN/card) absent from baseline — strong confirmation of cross-user data access",
+      "medium": "Mutated response differs from baseline (status or body) but new PII not confirmed — requires manual verification",
+      "low": "Small behavioral change (status diff only, length diff only) — weak signal",
+      "none": "Response identical to baseline, OR access denied (401/403), OR error page"
+    },
+    "severity_mapping": {
+      "critical": "IDOR on an account-management/privilege endpoint (allows account takeover)",
+      "high": "IDOR returning another user's PII (email, phone, address, order data)",
+      "medium": "IDOR returning non-PII data or state of another object",
+      "low": "Weak signal, requires manual confirmation"
+    },
+    "crt_categories": {
+      "idor": "Insecure Direct Object Reference (IDOR)",
+      "idor_pii_leak": "IDOR — PII Disclosure",
+      "idor_account_takeover": "IDOR — Account Takeover"
+    }
+  },
+  "test_cases": [
+    {
+      "id": "RGN-IDOR-NUM-001",
+      "name": "Numeric Adjacent (±1)",
+      "tier": 0,
+      "id_format": "numeric",
+      "category": "numeric_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "Mutate numeric IDs by ±1 — the most common IDOR (sequential integer IDs).",
+      "verification": {
+        "suggested_severity": "high",
+        "false_positive_patterns": [
+          "not found", "does not exist", "no such record",
+          "invalid id", "unknown id", "record not found"
+        ]
+      }
+    },
+    {
+      "id": "RGN-IDOR-NUM-002",
+      "name": "Numeric Boundary (0, 1, -1)",
+      "tier": 0,
+      "id_format": "numeric",
+      "category": "numeric_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "Try boundary values. ID 1 is often the admin/first user, 0 is often default, -1 for error-handling bugs.",
+      "verification": {
+        "suggested_severity": "high",
+        "false_positive_patterns": ["not found", "does not exist", "no such record"]
+      }
+    },
+    {
+      "id": "RGN-IDOR-NUM-003",
+      "name": "Numeric Escalation (±10, ±100, ±1000, int32 max)",
+      "tier": 1,
+      "id_format": "numeric",
+      "category": "numeric_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "Wider numeric mutations. Sent only after tier-0 produced a candidate signal (response differed from baseline but not confirmed).",
+      "verification": {
+        "suggested_severity": "high",
+        "false_positive_patterns": ["not found", "does not exist"]
+      }
+    },
+    {
+      "id": "RGN-IDOR-UUID-001",
+      "name": "UUID — Nil Value",
+      "tier": 0,
+      "id_format": "uuid",
+      "category": "uuid_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "Try the all-zero UUID. Some systems have a placeholder/default record at nil.",
+      "verification": {
+        "suggested_severity": "high",
+        "false_positive_patterns": ["not found", "does not exist"]
+      }
+    },
+    {
+      "id": "RGN-IDOR-UUID-002",
+      "name": "UUID — Case + Byte Flip",
+      "tier": 1,
+      "id_format": "uuid",
+      "category": "uuid_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "UUID case flip (parsers may be case-sensitive) and last-byte XOR (adjacent-ish mutation).",
+      "verification": {
+        "suggested_severity": "medium",
+        "false_positive_patterns": ["not found", "does not exist"]
+      }
+    },
+    {
+      "id": "RGN-IDOR-HASH-001",
+      "name": "Hash — Zero + Common-Input Hash",
+      "tier": 0,
+      "id_format": "md5|sha1|sha256",
+      "category": "hash_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "All-zero hash (placeholder record) + MD5/SHA1/SHA256 of '1' (often first record's ID).",
+      "verification": {
+        "suggested_severity": "medium",
+        "false_positive_patterns": ["not found", "does not exist"]
+      }
+    },
+    {
+      "id": "RGN-IDOR-EMAIL-001",
+      "name": "Email — Admin Probe",
+      "tier": 0,
+      "id_format": "email",
+      "category": "email_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "Try common admin email addresses on the same domain as the original.",
+      "verification": {
+        "suggested_severity": "high",
+        "false_positive_patterns": ["not found", "does not exist", "invalid email"]
+      }
+    },
+    {
+      "id": "RGN-IDOR-B64-001",
+      "name": "Base64 — Inner Numeric Mutation",
+      "tier": 0,
+      "id_format": "base64",
+      "category": "base64_mutation",
+      "classification": {"family": "IDOR", "cwe": "CWE-639", "crt_category": "idor"},
+      "description": "Decode base64 payload, apply numeric mutation to inner value, re-encode. Catches base64-wrapped numeric IDs (e.g. 'dXNlcjoxMjM=' → 'user:123').",
+      "verification": {
+        "suggested_severity": "high",
+        "false_positive_patterns": ["not found", "does not exist", "invalid token"]
+      }
+    }
+  ],
+  "global_assertions": {
+    "no_state_modification": true,
+    "no_write_operations": true,
+    "no_destructive_payloads": true,
+    "read_only_by_default": true
+  },
+  "destructive_payload_filter": {
+    "note": "IDOR stage is read-only by default. Any mutation that triggers DELETE/PUT/POST writes must be explicitly enabled via cfg.idor.allow_destructive=true. This filter is kept for symmetry with other stages.",
+    "patterns": [],
+    "override_required": false
+  }
+}

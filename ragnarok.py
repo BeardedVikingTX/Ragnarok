@@ -780,12 +780,27 @@ def _do_show_config(args, cfg) -> tuple[bool, str]:
 
 
 def _do_show_values_path(args, cfg) -> tuple[bool, str]:
-    path = vstore.values_file_in_use(cfg)
-    if path is None:
+    st = vstore.storage_status(cfg)
+    lines = [
+        "[⚔] Ragnarök — Secret Storage Posture",
+        f"    backend          : {st['backend']}"
+        + ("" if st["backend_available"] else "  [✗] required package NOT installed"),
+        f"    config dir       : {st['config_dir']}",
+    ]
+    if st["values_file"]:
+        lines.append(f"    values file      : {st['values_file']} (mode {st['file_mode']})")
+    else:
         d = vstore.app_config_dir(cfg)
         default_name = cfg.get("paths_bootstrap", {}).get("values_filename_yaml", "values.yaml")
-        return True, f"[i] No values file yet. It would be created at {d / default_name} (run --init-values or any --set-* command)."
-    return True, f"[i] Values file in use: {path}"
+        lines.append(f"    values file      : none yet — would be {d / default_name} (run --init-values or any --set-*)")
+    if st["backend"] == "encrypted":
+        lines.append(f"    encryption key   : {'RAGNAROK_SECRET_KEY env' if st['env_secret_key_set'] else 'local key file (export the env var for stronger at-rest protection)'}")
+    if st["inside_git_worktree"]:
+        lines.append("    [✗] SECURITY: config dir is inside a git working tree — secrets could be committed!")
+    if st["ephemeral"]:
+        lines.append("    [!] config dir is a temporary directory — values will not persist.")
+    ok = not st["inside_git_worktree"] and st["backend_available"]
+    return ok, "\n".join(lines)
 
 
 def _do_show_program(args, cfg) -> tuple[bool, str]:

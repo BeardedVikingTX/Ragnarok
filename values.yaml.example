@@ -1,0 +1,25 @@
+# =============================================================================
+# Ragnarok | Valhalla Security Labs
+# Public example for LOCAL runtime values (not the main config.yaml).
+# =============================================================================
+# This file is safe to commit: it contains no credentials, personal identifiers,
+# real target data, or externally active integration settings.
+#
+# The application's existing bootstrap function can copy this file into the
+# user's private Ragnarok configuration directory. Keep the resulting values.yaml
+# private; never commit it, values.json, ledger.json, or actual account data.
+#
+# This temporary template intentionally starts optional external services OFF.
+# It is not a policy file, target list, authorization grant, or guarantee that
+# the application performs no network activity. Do not run assessment stages
+# except within explicitly approved scope and an appropriate test environment.
+#
+# Preserve YAML types (booleans are not quoted). This example will evolve as the
+# project matures; future changes should preserve safe defaults and avoid real
+# examples of credentials or sensitive personal/account information.
+
+ai:
+  enabled: false
+
+telegram:
+  enabled: false

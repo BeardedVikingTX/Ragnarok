@@ -52,6 +52,18 @@ paths_bootstrap:
   ledger_filename: "ledger.json"
 
 # -----------------------------------------------------------------------------
+# Secret storage backend — how Telegram/Claude/MobSF keys are kept at rest.
+#   plaintext  (default) : chmod 600 values file, atomic+locked. Works unattended.
+#   keyring              : OS keychain (pip install keyring). Best + unattended-safe.
+#   encrypted            : Fernet-encrypted at rest (pip install cryptography);
+#                          key from $RAGNAROK_SECRET_KEY (preferred) or a chmod-600
+#                          key file. Env override: RAGNAROK_SECRET_BACKEND.
+# Inspect posture anytime with:  python3 ragnarok.py --show-values-path
+# -----------------------------------------------------------------------------
+values_store:
+  backend: "plaintext"     # plaintext | keyring | encrypted
+
+# -----------------------------------------------------------------------------
 # HUD / GUI — the live terminal dashboard. All cosmetic; disabling it never
 # changes scan behavior (plain timestamped logging is used instead).
 # -----------------------------------------------------------------------------
