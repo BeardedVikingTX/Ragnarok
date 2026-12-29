@@ -1255,6 +1255,7 @@ def _scan_host(
                     gated_denials, duration_s, errors, url_sources,
                     ai_calls}
     """
+    base_headers = {**base_headers, **runner.session_headers(host)}  # per-host authenticated session
     host_start = time.time()
     errors: list[dict] = []
 

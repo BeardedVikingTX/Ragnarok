@@ -698,14 +698,24 @@ def _crawl_and_archive_host(
 
     max_depth = int(crawl_cfg.get("depth", 3))
     max_urls = int(crawl_cfg.get("max_urls_per_host", 500))
+    # Hard wall-clock budget per host. Without this, a big CDN-fronted SPA that
+    # rate-limits every fetch toward the per-request timeout can keep the crawler
+    # busy for ~max_urls * timeout seconds (e.g. 500 * 10s ≈ 90 min/host). 0 = off.
+    max_seconds = float(crawl_cfg.get("max_seconds_per_host", 150) or 0)
+    deadline = (time.monotonic() + max_seconds) if max_seconds > 0 else None
+    budget_hit = False
     timeout = int(http_cfg.get("connect_timeout_seconds", 10))
     verify_tls = bool(http_cfg.get("verify_tls", True))
     allow_self_signed = set(http_cfg.get("verify_tls_allow_self_signed_hosts", []) or [])
     if host in allow_self_signed:
         verify_tls = False
 
-    headers = dict(http_cfg.get("headers", {}) or {})
-    headers.setdefault("User-Agent", "Ragnarok/1.0")
+    # Use the SAME header set httpx/ffuf/nuclei use via the runner: configured
+    # static headers (Accept / Accept-Language + the active BBP research header)
+    # PLUS a rotation-aware real browser User-Agent. The old code hardcoded
+    # "Ragnarok/1.0", which Cloudflare/Fastly/Akamai instantly 403-challenge —
+    # that is why CDN-fronted hosts were indexing 0 pages while httpx saw 200s.
+    headers = runner.request_headers(host)
 
     # Polite pacing scaled inversely by profile rate_multiplier
     mult = _profile_rate_multiplier(cfg)
@@ -739,6 +749,14 @@ def _crawl_and_archive_host(
     registration_pages: list[str] = []
 
     while queue and len(indexed_urls) + not_found_count + fetch_errors < max_urls:
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_hit = True
+            runner.log_event(
+                "ffuf", host, "crawl_budget_exhausted",
+                reason=f"max_seconds_per_host={int(max_seconds)}s reached",
+                indexed=len(indexed_urls), queued_remaining=len(queue),
+            )
+            break
         url, depth, src = queue.popleft()
         u_host = normalize_domain(url_host(url))
 
@@ -757,6 +775,17 @@ def _crawl_and_archive_host(
         if err is not None or status is None:
             fetch_errors += 1
             continue
+
+        # Session preflight: on the base page, if we have a session for this host
+        # but the response looks logged-out, WARN (never abort) so the researcher
+        # re-captures instead of scanning the whole host unauthenticated.
+        if src == "seed:base" and runner.has_session(host):
+            auth_cfg = (cfg.get("auth", {}) or {}).get("sessions", {}) or {}
+            if auth_cfg.get("preflight", True) and runner.session.looks_logged_out(status, final_url, body):
+                runner.log_event("ffuf", host, "session_logged_out",
+                                 reason="base page looks logged-out despite a configured session",
+                                 hint="re-capture this host's session (Burp/browser) into auth/sessions.yaml",
+                                 status=status)
 
         # Ensure redirect didn't bounce off-host or out-of-scope
         final_host = normalize_domain(url_host(final_url))

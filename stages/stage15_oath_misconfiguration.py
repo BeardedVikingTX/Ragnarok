@@ -94,6 +94,22 @@ def _safe_token(s: str) -> str:
 def _body_snippet(body: bytes, length: int = 300) -> str:
     return (body.decode("utf-8", errors="replace")[:length].strip() if body else "")
 
+
+def _load_allowed_hosts(run_dir: Path) -> set[str]:
+    p = run_dir / ARTIFACTS.get("full_scope", "full_scope.txt")
+    if not p.exists():
+        return set()
+    return {l.strip().lower().rstrip(".") for l in p.read_text(encoding="utf-8").splitlines()
+            if l.strip() and not l.strip().startswith("#")}
+
+
+def _host_from_url(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return ""
+
+
 def _is_host_allowed(url: str) -> bool:
     h = _host_from_url(url)
     return bool(h) and h in ALLOWED_HOSTS
@@ -475,6 +491,7 @@ def _send_token(verify_url, token, hdr_name, hdr_prefix, base_headers, timeout, 
 def _audit_jwt(runner, host, verify_url, tok, lib, cfg, base_headers, timeout, verify_tls,
                scope_snap, counter_start, stats, ai_state):
     """Audit one token against the verify endpoint. Returns (findings, claim_flags)."""
+    base_headers = {**base_headers, **runner.session_headers(host)}  # per-host authenticated session
     findings: list[dict] = []
     hdr_name, hdr_prefix = _token_header(cfg)
     token = tok["token"]

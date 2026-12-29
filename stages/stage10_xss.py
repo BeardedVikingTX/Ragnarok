@@ -916,6 +916,7 @@ def _scan_host(
     canary_cases, tier1_cases, destructive_patterns,
     base_headers, scope_snap, force, ai_state,
 ):
+    base_headers = {**base_headers, **runner.session_headers(host)}  # per-host authenticated session
     host_start = time.time()
     errors: list[dict] = []
     urls, url_sources = _aggregate_url_inventory(run_dir, host, base_url)

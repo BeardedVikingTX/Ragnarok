@@ -638,6 +638,7 @@ def _run_technique(technique, detail, endpoint, ctx_headers, base_headers,
 
 
 def _scan_host(runner, host, base_url, run_dir, cfg, lib, base_headers, scope_snap, ai_state):
+    base_headers = {**base_headers, **runner.session_headers(host)}  # per-host authenticated session
     t0 = time.time()
     errors: list[dict] = []
     urls, url_sources = _aggregate_url_inventory(run_dir, host, base_url)

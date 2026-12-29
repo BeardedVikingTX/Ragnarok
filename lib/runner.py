@@ -258,8 +258,27 @@ class Runner:
         self._ua_strategy = str(rot.get("strategy", "per_host"))
         self._ua_pool = [str(a) for a in (rot.get("agents") or []) if str(a).strip()]
 
+        # --- Per-host authenticated sessions (lib/session.py) ------------------
+        # Researcher-supplied Cookie / Authorization / CSRF headers, keyed by
+        # host. Injected into request_headers(host) so EVERY stage inherits the
+        # right logged-in session for the host it is touching (never broadcast).
+        try:
+            from lib.session import SessionStore
+            self._session = SessionStore.load(self.config)
+        except Exception:  # noqa: BLE001 — auth must never block a run from starting
+            from lib.session import SessionStore
+            self._session = SessionStore({}, source="load_error")
+
         # Run metadata (written once at init so we always know what ran)
         self._write_run_header()
+
+        # Announce session status (host NAMES only — never the secret values)
+        if self._session.enabled:
+            self.log_event("auth", "sessions", "loaded",
+                           count=len(self._session.hosts()), hosts=self._session.hosts())
+            warn = self._session.perms_warning()
+            if warn:
+                self.log_event("auth", "sessions", "perms_warning", hint=warn)
 
     # ------------------------------------------------------------------
     # Secret redaction
@@ -344,9 +363,29 @@ class Runner:
         by ragnarok.py) + the chosen User-Agent + any per-call extras."""
         headers = dict(self._static_headers)
         headers["User-Agent"] = self.user_agent(host)
+        # Per-host authenticated session (Cookie / Authorization / CSRF). Scoped
+        # strictly to `host` — headers_for() returns {} for any other host, so a
+        # session is never broadcast across targets. A per-call `extra` still wins.
+        sess = self._session.headers_for(host)
+        if sess:
+            headers.update(sess)
         if extra:
             headers.update({str(k): str(v) for k, v in extra.items()})
         return headers
+
+    def session_headers(self, host: Optional[str] = None) -> dict[str, str]:
+        """The authenticated-session headers for `host` only ({} if none). Stages
+        that build their own header dict merge this in per host to become
+        authenticated: base_headers = {**base_headers, **runner.session_headers(host)}."""
+        return self._session.headers_for(host)
+
+    def has_session(self, host: Optional[str] = None) -> bool:
+        return self._session.has_session(host)
+
+    @property
+    def session(self):
+        """The SessionStore (for redaction / preflight helpers)."""
+        return self._session
 
     def header_cli_args(self, host: Optional[str] = None, flag: str = "-H",
                         extra: Optional[dict] = None) -> list[str]:
