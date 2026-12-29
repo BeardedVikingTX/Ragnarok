@@ -113,7 +113,7 @@ _STAGE_SPECS: dict[str, dict] = {
     "xss":      {"module": "stages.stage10_xss",                   "input": "live_scope", "dep": "httpx", "experimental": False, "optional": False},
     "idor":     {"module": "stages.stage11_idor",                  "input": "live_scope", "dep": "httpx", "experimental": False, "optional": False},
     "rce":      {"module": "stages.stage12_rce",                   "input": "live_scope", "dep": "httpx", "experimental": False, "optional": False},
-    "bizlogic": {"module": "stages.stage13_business_logic_flaw",   "input": "live_scope", "dep": "httpx", "experimental": True,  "optional": True},
+    "bizlogic": {"module": "stages.stage13_business_logic_flow",   "input": "live_scope", "dep": "httpx", "experimental": True,  "optional": True},
     "bfla":     {"module": "stages.stage14_bfla",                  "input": "live_scope", "dep": "httpx", "experimental": True,  "optional": True},
     "oauth":    {"module": "stages.stage15_oath_misconfiguration", "input": "live_scope", "dep": "httpx", "experimental": True,  "optional": True},
 }

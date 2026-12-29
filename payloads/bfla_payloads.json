@@ -1,0 +1,266 @@
+{
+  "metadata": {
+    "name": "Ragnarok BFLA Technique Library",
+    "author": "BeardedVikingTX | Bearded Viking",
+    "company": "Valhalla Security Labs",
+    "version": "1.0.0",
+    "category": "Broken Function Level Authorization (BFLA)",
+    "classification": "Defensive QA & Regression Audit",
+    "schema_version": "1.0",
+    "description": "BFLA is not payload-string based — it is an authorization test. The signal is a response: a privileged FUNCTION invoked by a lower-privileged (or anonymous) principal that should have been refused. Each technique describes how to reach a privileged function under reduced privilege and how to tell acceptance from refusal. Read/probe techniques run by default; state-changing writes to privileged endpoints are gated by cfg.bfla.allow_state_changing, and account-deletion / money-movement endpoints are hard-blocked regardless.",
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "note": "Initial — privileged-endpoint detection, direct access, verb/method tampering, header bypass, path normalization"
+      }
+    ]
+  },
+  "safety": {
+    "read_probes_default": true,
+    "state_changing_writes": "gated_by_cfg_allow_state_changing",
+    "never_execute_endpoints": "hard-blocked even with allow_state_changing",
+    "note": "The proof-of-concept is the authorization decision (2xx where 401/403 belongs), not the destructive effect. The scanner never completes an irreversible third-party action."
+  },
+  "privileged_path_patterns": [
+    "admin",
+    "administrator",
+    "/manage",
+    "management",
+    "/internal",
+    "console",
+    "superuser",
+    "/staff",
+    "moderator",
+    "/mod/",
+    "/sudo",
+    "impersonate",
+    "/su/",
+    "/config",
+    "settings/global",
+    "system",
+    "/audit",
+    "/users/",
+    "/user/",
+    "/accounts/",
+    "/roles",
+    "/role/",
+    "/grant",
+    "/revoke",
+    "/promote",
+    "/approve",
+    "/disable",
+    "/enable",
+    "/ban",
+    "/unban",
+    "/suspend",
+    "/reset",
+    "/export",
+    "/backup",
+    "/debug",
+    "/metrics",
+    "/actuator",
+    "dashboard",
+    "/api/admin",
+    "/api/internal",
+    "/api/v1/admin",
+    "/private",
+    "/owner",
+    "/billing/admin"
+  ],
+  "privileged_content_indicators": [
+    "user list",
+    "all users",
+    "manage users",
+    "admin panel",
+    "administration",
+    "role",
+    "permission",
+    "privilege",
+    "audit log",
+    "system settings",
+    "\"is_admin\"",
+    "\"role\":",
+    "\"admin\"",
+    "delete user",
+    "edit user",
+    "grant",
+    "revoke",
+    "impersonate",
+    "dashboard",
+    "configuration",
+    "secret",
+    "api key",
+    "token",
+    "export",
+    "all accounts"
+  ],
+  "refusal_indicators": [
+    "unauthorized",
+    "forbidden",
+    "access denied",
+    "permission denied",
+    "not allowed",
+    "must be an administrator",
+    "login required",
+    "please log in",
+    "authentication required",
+    "insufficient privileges",
+    "403",
+    "401"
+  ],
+  "techniques": [
+    {
+      "id": "RGN-BFLA-DIRECT-001",
+      "name": "Direct Privileged Access (reduced privilege)",
+      "tier": 0,
+      "enabled": true,
+      "category": "bfla_privileged_function",
+      "classification": {
+        "family": "BFLA",
+        "cwe": "CWE-862",
+        "crt_category": "bfla_privileged_function"
+      },
+      "method": "GET",
+      "state_changing": false,
+      "description": "Request the privileged endpoint as the current (low-priv/anonymous) identity. A 2xx with privileged content = missing function-level authorization (CWE-862). A 401/403/login-redirect = properly protected.",
+      "verification": {
+        "accept": "2xx_with_privileged_content",
+        "suggested_severity": "high"
+      }
+    },
+    {
+      "id": "RGN-BFLA-METHOD-001",
+      "name": "HTTP Method / Verb Tampering",
+      "tier": 1,
+      "enabled": true,
+      "category": "bfla_method_bypass",
+      "classification": {
+        "family": "BFLA",
+        "cwe": "CWE-863",
+        "crt_category": "bfla_method_bypass"
+      },
+      "methods": [
+        "HEAD",
+        "OPTIONS",
+        "POST",
+        "PUT",
+        "PATCH"
+      ],
+      "state_changing": true,
+      "description": "When the primary method is refused, retry the same privileged path with alternate verbs. Many frameworks apply authorization to GET/POST but not HEAD/OPTIONS or an unexpected verb. HEAD/OPTIONS are read-safe and run by default; POST/PUT/PATCH are sent only with allow_state_changing.",
+      "verification": {
+        "accept": "alt_verb_2xx_when_primary_denied",
+        "suggested_severity": "high"
+      }
+    },
+    {
+      "id": "RGN-BFLA-OVERRIDE-001",
+      "name": "Method-Override Header Bypass",
+      "tier": 1,
+      "enabled": true,
+      "category": "bfla_header_bypass",
+      "classification": {
+        "family": "BFLA",
+        "cwe": "CWE-863",
+        "crt_category": "bfla_header_bypass"
+      },
+      "method": "GET",
+      "state_changing": false,
+      "headers": [
+        {
+          "X-HTTP-Method-Override": "GET"
+        },
+        {
+          "X-HTTP-Method": "GET"
+        },
+        {
+          "X-Method-Override": "GET"
+        },
+        {
+          "X-Original-URL": "{{PATH}}"
+        },
+        {
+          "X-Rewrite-URL": "{{PATH}}"
+        },
+        {
+          "X-Forwarded-For": "127.0.0.1"
+        },
+        {
+          "X-Forwarded-Host": "localhost"
+        },
+        {
+          "X-Originating-IP": "127.0.0.1"
+        },
+        {
+          "X-Remote-Addr": "127.0.0.1"
+        },
+        {
+          "X-Custom-IP-Authorization": "127.0.0.1"
+        }
+      ],
+      "description": "Reach the privileged function via override/trust headers: method-override headers, X-Original-URL/X-Rewrite-URL (front-end/back-end path-auth mismatch), and trusted-origin headers (X-Forwarded-For 127.0.0.1) that some gateways treat as internal. All GET — read-safe.",
+      "verification": {
+        "accept": "2xx_with_privileged_content_via_header",
+        "suggested_severity": "high"
+      }
+    },
+    {
+      "id": "RGN-BFLA-PATH-001",
+      "name": "Path Normalization Bypass",
+      "tier": 1,
+      "enabled": true,
+      "category": "bfla_path_bypass",
+      "classification": {
+        "family": "BFLA",
+        "cwe": "CWE-863",
+        "crt_category": "bfla_path_bypass"
+      },
+      "method": "GET",
+      "state_changing": false,
+      "path_variants": [
+        "{{PATH}}/",
+        "{{PATH}}/.",
+        "{{PATH}}%2f",
+        "{{PATH}}..;/",
+        "{{PATH}};/",
+        "{{PATH_UPPER}}",
+        "/%2e{{PATH}}",
+        "{{PATH}}.json",
+        "{{PATH}}~",
+        "{{PATH}}#"
+      ],
+      "description": "Front-end authorization often matches an exact path while the back-end normalizes variants. Request case-swapped, trailing-slash, matrix-param (;/), encoded-dot, and extension-suffixed variants of the privileged path. All GET — read-safe.",
+      "verification": {
+        "accept": "2xx_with_privileged_content_via_path_variant",
+        "suggested_severity": "high"
+      }
+    }
+  ],
+  "never_execute_endpoints": [
+    "delete-account",
+    "deleteaccount",
+    "close-account",
+    "account/delete",
+    "users/delete",
+    "user/delete",
+    "/delete-user",
+    "transfer",
+    "withdraw",
+    "payout",
+    "wire",
+    "/pay",
+    "payment",
+    "refund",
+    "charge",
+    "billing/charge",
+    "wipe",
+    "purge",
+    "/destroy",
+    "factory-reset",
+    "drop-database"
+  ],
+  "global_assertions": {
+    "no_irreversible_third_party_action": true,
+    "authorization_decision_is_the_poc": true
+  }
+}

@@ -1,0 +1,241 @@
+{
+  "metadata": {
+    "name": "Ragnarok OAuth / Auth Misconfiguration Library",
+    "author": "BeardedVikingTX | Bearded Viking",
+    "company": "Valhalla Security Labs",
+    "version": "1.0.0",
+    "category": "OAuth 2.0 / OIDC / JWT Authentication Misconfiguration",
+    "classification": "Defensive QA & Regression Audit",
+    "schema_version": "1.0",
+    "description": "Auth misconfiguration is detected by observing the server's AUTHENTICATION decision. Two families: (1) OAuth/OIDC flow flaws — attacker-controlled redirect_uri (token theft, CWE-601), missing/static state (CSRF, CWE-352), PKCE not enforced, implicit-flow token leakage; and (2) JWT validation flaws — alg:none acceptance, signature not verified, weak HMAC secret, algorithm confusion, expired-token acceptance (CWE-347/287/613). JWT tampering is performed on the researcher's OWN token to prove the server accepts what it should reject. The tool never forges a token to impersonate a specific real user or move money.",
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "note": "Initial — redirect_uri, state/PKCE, JWT alg:none/tamper/weak-secret/expired"
+      }
+    ]
+  },
+  "safety": {
+    "jwt_tampering_target": "researcher_own_token_only",
+    "account_takeover": false,
+    "note": "The proof is the server's acceptance of an invalid/unsigned/expired token or an attacker-controlled redirect — not impersonation of a real user. Impact is demonstrated manually in the report."
+  },
+  "oauth_endpoint_patterns": [
+    "/authorize",
+    "/oauth/authorize",
+    "/oauth2/authorize",
+    "/connect/authorize",
+    "/oauth/token",
+    "/oauth2/token",
+    "/connect/token",
+    "/token",
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/auth",
+    "/sso",
+    "/saml",
+    "/callback",
+    "/oauth/callback",
+    "/oidc",
+    "/openid",
+    "/.well-known/openid-configuration",
+    "/.well-known/oauth-authorization-server"
+  ],
+  "redirect_uri_param_names": [
+    "redirect_uri",
+    "redirect",
+    "redirect_url",
+    "redirectUrl",
+    "return_uri",
+    "returnUrl",
+    "return_to",
+    "returnTo",
+    "callback",
+    "callback_url",
+    "next",
+    "continue",
+    "url",
+    "dest",
+    "destination",
+    "goto",
+    "RelayState",
+    "ReturnUrl"
+  ],
+  "redirect_uri_variants": [
+    "https://{{EVIL}}",
+    "https://{{EVIL}}/callback",
+    "//{{EVIL}}",
+    "https://{{TARGET}}.{{EVIL}}",
+    "https://{{TARGET}}@{{EVIL}}",
+    "https://legit@{{EVIL}}",
+    "https://{{EVIL}}\\.{{TARGET}}",
+    "https://{{EVIL}}#@{{TARGET}}",
+    "https://{{EVIL}}%2f.{{TARGET}}",
+    "https://{{TARGET}}.{{EVIL}}/callback",
+    "/\\{{EVIL}}",
+    "https://{{TARGET}}/redirect?url=https://{{EVIL}}"
+  ],
+  "techniques": [
+    {
+      "id": "RGN-OAUTH-REDIR-001",
+      "name": "OAuth redirect_uri Validation Bypass",
+      "tier": 0,
+      "enabled": true,
+      "category": "oauth_open_redirect",
+      "classification": {
+        "family": "OAuth",
+        "cwe": "CWE-601",
+        "crt_category": "oauth_open_redirect"
+      },
+      "description": "Supply an attacker-controlled redirect_uri to the authorization endpoint. If the server redirects (3xx Location) to, or reflects, the evil host, authorization codes/tokens can be stolen (account takeover). Highest-impact OAuth flaw.",
+      "verification": {
+        "accept": "location_or_reflection_to_evil",
+        "suggested_severity": "critical"
+      }
+    },
+    {
+      "id": "RGN-OAUTH-STATE-001",
+      "name": "Missing / Static OAuth state (CSRF)",
+      "tier": 1,
+      "enabled": true,
+      "category": "oauth_missing_state",
+      "classification": {
+        "family": "OAuth",
+        "cwe": "CWE-352",
+        "crt_category": "oauth_missing_state"
+      },
+      "description": "Request the authorization flow without a state parameter (or with a repeated static one). If the flow proceeds and the callback is accepted without binding state to the session, the flow is CSRF-able (login CSRF / account linking).",
+      "verification": {
+        "accept": "flow_proceeds_without_state",
+        "suggested_severity": "medium"
+      }
+    },
+    {
+      "id": "RGN-OAUTH-PKCE-001",
+      "name": "PKCE Not Enforced",
+      "tier": 1,
+      "enabled": true,
+      "category": "oauth_pkce_missing",
+      "classification": {
+        "family": "OAuth",
+        "cwe": "CWE-287",
+        "crt_category": "oauth_pkce_missing"
+      },
+      "description": "For public clients, request the token exchange without a code_verifier/code_challenge. If the server issues tokens anyway, PKCE is not enforced (authorization-code interception risk).",
+      "verification": {
+        "accept": "token_without_pkce",
+        "suggested_severity": "medium"
+      }
+    },
+    {
+      "id": "RGN-JWT-NONE-001",
+      "name": "JWT alg:none Acceptance",
+      "tier": 0,
+      "enabled": true,
+      "category": "jwt_alg_none",
+      "classification": {
+        "family": "JWT",
+        "cwe": "CWE-347",
+        "crt_category": "jwt_alg_none"
+      },
+      "jwt_variants": [
+        "none",
+        "None",
+        "NONE",
+        "nOnE"
+      ],
+      "description": "Re-send the researcher's own token with alg set to 'none' and the signature stripped. If the server still treats the request as authenticated, it accepts unsigned tokens — full auth bypass / token forgery.",
+      "verification": {
+        "accept": "authenticated_with_unsigned_token",
+        "suggested_severity": "critical"
+      }
+    },
+    {
+      "id": "RGN-JWT-SIG-001",
+      "name": "JWT Signature Not Verified",
+      "tier": 0,
+      "enabled": true,
+      "category": "jwt_sig_not_verified",
+      "classification": {
+        "family": "JWT",
+        "cwe": "CWE-347",
+        "crt_category": "jwt_sig_not_verified"
+      },
+      "description": "Flip the bytes of the token's signature and re-send. If the server still authenticates the request, it does not verify the signature at all.",
+      "verification": {
+        "accept": "authenticated_with_broken_signature",
+        "suggested_severity": "critical"
+      }
+    },
+    {
+      "id": "RGN-JWT-WEAK-001",
+      "name": "JWT Weak HMAC Secret",
+      "tier": 0,
+      "enabled": true,
+      "category": "jwt_weak_secret",
+      "classification": {
+        "family": "JWT",
+        "cwe": "CWE-347",
+        "crt_category": "jwt_weak_secret"
+      },
+      "description": "Offline: recover the HS256 signing secret of the researcher's own token against a wordlist. A recovered secret proves the app signs with a guessable key — an attacker can forge arbitrary tokens. No server request required to confirm the weakness.",
+      "verification": {
+        "accept": "secret_recovered_offline",
+        "suggested_severity": "critical"
+      }
+    },
+    {
+      "id": "RGN-JWT-EXP-001",
+      "name": "Expired JWT Accepted",
+      "tier": 1,
+      "enabled": true,
+      "category": "jwt_expired_accepted",
+      "classification": {
+        "family": "JWT",
+        "cwe": "CWE-613",
+        "crt_category": "jwt_expired_accepted"
+      },
+      "description": "Set the token's exp claim to the past (keeping the original signature) and re-send. If the server authenticates it, it does not enforce expiry (and, since the signature no longer matches, likely does not verify the signature either).",
+      "verification": {
+        "accept": "authenticated_with_expired_token",
+        "suggested_severity": "high"
+      }
+    }
+  ],
+  "jwt_authenticated_indicators": [
+    "\"authenticated\"",
+    "\"user\"",
+    "\"email\"",
+    "\"id\":",
+    "\"role\"",
+    "dashboard",
+    "welcome",
+    "logout",
+    "my account",
+    "profile",
+    "\"sub\""
+  ],
+  "jwt_rejected_indicators": [
+    "unauthorized",
+    "invalid token",
+    "token expired",
+    "jwt expired",
+    "invalid signature",
+    "signature verification failed",
+    "forbidden",
+    "authentication required",
+    "please log in",
+    "401",
+    "malformed"
+  ],
+  "defaults": {
+    "evil_host": "evil-oauth-poc.example",
+    "jwt_secret_wordlist_file": null
+  },
+  "global_assertions": {
+    "no_account_takeover_of_real_users": true,
+    "jwt_tampering_on_own_token_only": true,
+    "authentication_decision_is_the_poc": true
+  }
+}

@@ -68,6 +68,24 @@ CWE_INFO: dict[str, dict[str, str]] = {
                 "description": "The application does not enforce the required order of steps, letting an attacker skip or jump workflow states (e.g. reach 'paid' without paying)."},
     "CWE-472": {"title": "External Control of Assumed-Immutable Web Parameter",
                 "description": "A value the server assumes it controls (price, total, role) is actually client-controlled and trusted, enabling price/privilege tampering."},
+    "CWE-285": {"title": "Improper Authorization",
+                "description": "The application does not correctly check that the caller is permitted to perform the requested function, allowing privileged actions by unprivileged users."},
+    "CWE-862": {"title": "Missing Authorization",
+                "description": "A privileged function performs no authorization check at all, so any caller — even anonymous — can invoke it (Broken Function Level Authorization)."},
+    "CWE-863": {"title": "Incorrect Authorization",
+                "description": "An authorization check exists but is flawed or bypassable (e.g. via HTTP method or header tampering), letting unprivileged users reach privileged functions."},
+    "CWE-287": {"title": "Improper Authentication",
+                "description": "The application does not correctly prove a caller's identity, allowing authentication bypass (e.g. accepting an unsigned or expired token)."},
+    "CWE-347": {"title": "Improper Verification of Cryptographic Signature",
+                "description": "The application does not properly verify a token's signature (alg:none, unchecked signature, algorithm confusion, or a weak secret), allowing token forgery."},
+    "CWE-601": {"title": "Open Redirect",
+                "description": "An attacker-controlled redirect target is accepted (e.g. an OAuth redirect_uri), enabling token/credential theft or phishing."},
+    "CWE-352": {"title": "Cross-Site Request Forgery",
+                "description": "A state-changing or auth flow lacks an unpredictable anti-CSRF token (e.g. a missing OAuth 'state'), letting an attacker forge requests."},
+    "CWE-384": {"title": "Session Fixation",
+                "description": "The application reuses a pre-authentication session identifier after login, letting an attacker fixate and hijack a victim's session."},
+    "CWE-613": {"title": "Insufficient Session Expiration",
+                "description": "Tokens or sessions remain valid past their intended lifetime (e.g. the server accepts an expired JWT)."},
 }
 
 # Default CWE per stage/crt_category family (fallback when a finding lacks one).
@@ -80,6 +98,16 @@ _CATEGORY_DEFAULT_CWE = {
     "workflow_bypass": "CWE-841", "quantity_tampering": "CWE-840",
     "discount_abuse": "CWE-840", "role_tampering": "CWE-639",
     "business_logic": "CWE-840", "parameter_pollution": "CWE-840",
+    "bfla": "CWE-862", "bfla_missing_authz": "CWE-862",
+    "bfla_privileged_function": "CWE-862", "bfla_method_bypass": "CWE-863",
+    "bfla_header_bypass": "CWE-863", "bfla_path_bypass": "CWE-863",
+    "broken_function_level_authorization": "CWE-862",
+    "oauth_open_redirect": "CWE-601", "oauth_missing_state": "CWE-352",
+    "oauth_pkce_missing": "CWE-287", "oauth_implicit_leak": "CWE-287",
+    "oauth_scope_escalation": "CWE-285", "session_fixation": "CWE-384",
+    "jwt_alg_none": "CWE-347", "jwt_sig_not_verified": "CWE-347",
+    "jwt_weak_secret": "CWE-347", "jwt_alg_confusion": "CWE-347",
+    "jwt_expired_accepted": "CWE-613", "auth_bypass": "CWE-287",
 }
 
 

@@ -818,19 +818,55 @@ rce:
 # Experimental stages (13-15) — implemented incrementally. Each stays disabled
 # and self-skips until its stage module ships a run_stage(). Safe to leave as-is.
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Stage 14 — Broken Function Level Authorization (BFLA).
+# Detection runs unrestricted: direct access under reduced privilege, verb
+# tampering (HEAD/OPTIONS read-safe by default), override/trust headers, and
+# path-normalization bypasses — all GET/read probes. State-changing writes to
+# privileged endpoints require allow_state_changing; account-deletion and
+# money-movement endpoints are hard-blocked regardless (see payload file's
+# never_execute_endpoints). auth_contexts are reduced identities to test with
+# (anonymous is always included); cfg.auth is the privileged baseline.
+# -----------------------------------------------------------------------------
 bfla:
-  enabled: false
+  enabled: true
   payloads_file: "payloads/bfla_payloads.json"
   rate_limit_seconds: 1.0
   request_timeout: 10
-  inject_auth: true
+  max_endpoints_per_host: 60
+  max_requests_per_host: 400
+  max_ai_iterations: 3            # per endpoint: how many times the AI may steer the next technique
+  allow_state_changing: false     # ⚠️ opt-in — permits POST/PUT/PATCH/DELETE to privileged endpoints
+  auth_contexts: []               # optional low-priv identities: [{name: "low_priv", headers: {Authorization: "Bearer <token>"}}]
 
+# -----------------------------------------------------------------------------
+# Stage 15 — OAuth 2.0 / OIDC / JWT misconfiguration.
+# Detection is unrestricted: redirect_uri bypass, state/PKCE checks, and full
+# JWT auditing (alg:none, signature-not-verified, expired-token acceptance, and
+# OFFLINE weak-secret recovery). JWT tampering is done on YOUR OWN token to prove
+# the server accepts what it should reject — never to impersonate a real user.
+#   verify_endpoint : a URL that returns authenticated content with a valid token
+#                     and 401/unauth without (used to calibrate JWT tests). If
+#                     unset, an /me|/account|/profile|… endpoint or base URL is used.
+#   jwt             : your own JWT, if not already in auth.bearer_token.token
+#   auth_contexts   : accounts you own, for cross-account testing:
+#                     [{name: "second", token: "<jwt>"}]
+#   evil_host       : benign PoC host used only as a redirect_uri VALUE (never contacted)
+# -----------------------------------------------------------------------------
 oauth:
-  enabled: false
+  enabled: true
   payloads_file: "payloads/oath_miconsiguration_payloads.json"
-  rate_limit_seconds: 1.0
   request_timeout: 10
-  inject_auth: true
+  max_endpoints_per_host: 40
+  max_requests_per_host: 300
+  max_ai_iterations: 3
+  token_header: "Authorization"
+  token_prefix: "Bearer "
+  verify_endpoint: null
+  jwt: null
+  auth_contexts: []
+  evil_host: "evil-oauth-poc.example"
+  jwt_secret_wordlist_file: null
 
 # -----------------------------------------------------------------------------
 # APK Auditor stage (mobile app analysis)
