@@ -604,7 +604,7 @@
         },
         "suggested_severity": "critical"
       },
-      "notes": "Thymeleaf `${7*7}` returns 49 as proof-of-eval. Full RCE requires the template to actually be parsed (not just template-injected). The `__${...}__::.x` variant is the standard "preprocessing" payload — works even when partial templates are rendered."
+      "notes": "Thymeleaf `${7*7}` returns 49 as proof-of-eval. Full RCE requires the template to actually be parsed (not just template-injected). The `__${...}__::.x` variant is the standard 'preprocessing' payload — works even when partial templates are rendered."
     },
 
     {
@@ -1252,7 +1252,7 @@
         },
         "suggested_severity": "critical"
       },
-      "notes": "DISABLED. NEVER enable on a live target. These are reverse shells — establishing one gives you interactive command access and violates the terms of essentially every bug bounty program (they require demonstrations of impact, not persistent access). Kept only as documentation. If a program allows "proof of concept shell" (rare), coordinate with their team first."
+      "notes": "DISABLED. NEVER enable on a live target. These are reverse shells — establishing one gives you interactive command access and violates the terms of essentially every bug bounty program (they require demonstrations of impact, not persistent access). Kept only as documentation. If a program allows 'proof of concept shell' (rare), coordinate with their team first."
     }
 
   ],

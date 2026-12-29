@@ -64,6 +64,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from lib import ledger, notifier
+from lib import crt, findings_io, page_inventory
 from lib.normalize import dedupe_urls, normalize_url, url_host
 from lib.runner import Runner
 from lib.schema import ARTIFACTS
@@ -415,6 +416,7 @@ def _aggregate_url_inventory(run_dir: Path, host: str, base_url: str) -> tuple[l
         "nuclei": _load_nuclei_urls(run_dir, host),
         "nikto":  _load_nikto_urls(run_dir, host),
         "zap":    _load_zap_urls(run_dir, host),
+        "site_mapping": page_inventory.load_site_mapping_urls(run_dir, host),
     }
     all_urls: list[str] = []
     for u in by_source.values(): all_urls.extend(u)
@@ -785,6 +787,33 @@ def _verify_timing(
     }
 
 
+def _recheck_timing_stable(
+    sp: "ScanPoint",
+    payload: str,
+    baseline: dict,
+    case: dict,
+    request_timeout: int,
+    max_body: int,
+    verify_tls: bool,
+    actual_threshold: Optional[float],
+) -> tuple[bool, int]:
+    """Re-send a timing payload ONCE to confirm the delay is consistent and not
+    a one-off network stall. A confirmed RCE here can be a Critical payout, so a
+    single slow response must never be enough. Returns (stable, requests_sent).
+    A repeated timeout counts as stable (the sleep is really hanging)."""
+    try:
+        pm, pu, pb, ph = sp.build(payload)
+    except Exception:  # noqa: BLE001
+        return False, 0
+    resp2 = _http_request(pm, pu, timeout=request_timeout, headers=ph, body=pb,
+                          max_body_bytes=max_body, verify_tls=verify_tls)
+    timing_block = (case.get("verification") or {}).get("timing", {}) or {}
+    if not resp2.get("ok"):
+        return (_is_timeout_error(resp2.get("error")), 1)
+    r = _verify_timing(baseline, resp2, timing_block, actual_threshold=actual_threshold)
+    return (r["confidence"] == "high", 1)
+
+
 def _verify_reflection(
     baseline: dict,
     injected: dict,
@@ -1102,6 +1131,7 @@ def _ai_classify_finding(cfg: dict, runner: Runner, finding: dict, ai_state: dic
         f"Injected: {finding.get('evidence', {}).get('injected')}\n"
         f"Response snippet (240 chars):\n"
         f"{(finding.get('evidence', {}).get('injected', {}).get('body_snippet') or '')[:240]}\n\n"
+        "Weigh the detection indicators above against the intended effect of the payload; only mark is_true_positive true if the evidence genuinely matches the expected exploit behavior for this vulnerability class.\n\n"
         "Return JSON ONLY:\n"
         '{"is_true_positive": true|false, "confidence": "high"|"medium"|"low", '
         '"cwe": "CWE-78|CWE-1336|CWE-917|CWE-502", '
@@ -1321,7 +1351,8 @@ def _format_telegram_summary(run_dir, findings, hosts_processed, duration_s) -> 
                        if rew.get("available") else rew.get("reason", "n/a"))
             lines.append(f"▶ <code>{url}</code>")
             lines.append(f"   💉 <code>{pay}</code> <i>({case})</i>")
-            lines.append(f"   🏷 {crt} • {cwe} • {conf} • {sev} • det={det}")
+            crt_disp = esc(str(f.get("classification", {}).get("crt_display") or ""))
+            lines.append(f"   🏷 {crt} • {cwe} • CRT: {crt_disp} • {conf} • det={det}")
             lines.append(f"   💰 {esc(rew_str)}")
             # Include command output if present
             cmd_output = f.get("evidence", {}).get("command_output") or ""
@@ -1374,6 +1405,7 @@ def _scan_host(
     timing_delay_override = rce_cfg.get("timing_delay_seconds")
     max_payloads_per_case = int(rce_cfg.get("tier0_max_payloads_per_case", 0))
     oast_domain = (rce_cfg.get("oast_domain") or "").strip() or None
+    double_check = bool(rce_cfg.get("timing_double_check", True))
 
     pages_scanned = 0
     points_tested = 0
@@ -1382,6 +1414,7 @@ def _scan_host(
     requests_made = 0
     findings: list[dict] = []
     finding_counter = 0
+    tested_sigs: set = set()  # (location, path, param) already fuzzed this host
 
     if not urls and rce_cfg.get("require_url_inventory", True):
         return findings, {
@@ -1427,6 +1460,12 @@ def _scan_host(
             if sp.location != "url_query" and sp.url and not _is_host_allowed(sp.url):
                 gated_denials += 1
                 continue
+
+            # Optimization: fuzz each (location, path, param) once per host.
+            _sig = (sp.location, urlparse(sp.url).path, sp.name)
+            if _sig in tested_sigs:
+                continue
+            tested_sigs.add(_sig)
 
             points_tested += 1
 
@@ -1521,6 +1560,19 @@ def _scan_host(
                     analysis = _analyze_rce_response(
                         baseline, resp_p, payload, nonce, case, actual_threshold=actual_threshold,
                     )
+                    # Jitter filter: a timing-based Critical must reproduce.
+                    if (double_check and analysis.get("detection_kind") == "timing"
+                            and analysis["confidence"] == "high"):
+                        _stable, _extra = _recheck_timing_stable(
+                            sp, payload, baseline, case, request_timeout, max_body, verify_tls, actual_threshold)
+                        requests_made += _extra; payloads_sent += _extra
+                        if _stable:
+                            analysis["indicators"].append("timing_confirmed_stable_2x")
+                        else:
+                            analysis["confidence"] = "medium"
+                            analysis["raw_score"] = min(analysis["raw_score"], 0.5)
+                            analysis["severity"] = "medium"
+                            analysis["indicators"].append("timing_jitter_unconfirmed_on_recheck")
                     status = _categorize(analysis["confidence"], analysis["fp_hit"])
 
                     # Update family state
@@ -1642,6 +1694,19 @@ def _scan_host(
                     analysis = _analyze_rce_response(
                         baseline, resp_p, payload, nonce, case, actual_threshold=actual_threshold,
                     )
+                    # Jitter filter: a timing-based Critical must reproduce.
+                    if (double_check and analysis.get("detection_kind") == "timing"
+                            and analysis["confidence"] == "high"):
+                        _stable, _extra = _recheck_timing_stable(
+                            sp, payload, baseline, case, request_timeout, max_body, verify_tls, actual_threshold)
+                        requests_made += _extra; payloads_sent += _extra
+                        if _stable:
+                            analysis["indicators"].append("timing_confirmed_stable_2x")
+                        else:
+                            analysis["confidence"] = "medium"
+                            analysis["raw_score"] = min(analysis["raw_score"], 0.5)
+                            analysis["severity"] = "medium"
+                            analysis["indicators"].append("timing_jitter_unconfirmed_on_recheck")
                     status = _categorize(analysis["confidence"], analysis["fp_hit"])
 
                     if status in ("CONFIRMED", "MEDIUM"):
@@ -1687,9 +1752,7 @@ def _scan_host(
                         time.sleep(rate_limit)
 
     for f in findings:
-        f["estimated_reward"] = _estimate_reward(
-            scope_snap, (f.get("classification") or {}).get("severity")
-        )
+        crt.enrich_finding(f, scope_snap)
 
     return findings, {
         "pages_scanned": pages_scanned,
@@ -1790,6 +1853,8 @@ def run_stage(runner: Runner, live_scope_path: Path, run_dir: Path,
 
         _write_host_artifact(out_path, host, base_url, stats, host_findings, stats["url_sources"])
 
+        # Step 5: persist real findings grouped by CWE -> rce/<CWE>.json
+        findings_io.save_by_cwe(run_dir, "rce", host_findings)
         hosts_processed += 1
         total_payloads += stats["payloads_sent"]
         total_points += stats["points_tested"]
