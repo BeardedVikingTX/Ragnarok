@@ -62,6 +62,12 @@ CWE_INFO: dict[str, dict[str, str]] = {
                  "description": "Untrusted input is rendered by a server-side template engine, frequently leading to remote code execution."},
     "CWE-502": {"title": "Deserialization of Untrusted Data",
                 "description": "The application deserializes attacker-controlled data, enabling object injection and often remote code execution."},
+    "CWE-840": {"title": "Business Logic Errors",
+                "description": "A flaw in the intended business workflow lets an attacker abuse legitimate functionality (e.g. negative quantities, stacked discounts) for unintended gain."},
+    "CWE-841": {"title": "Improper Enforcement of Behavioral Workflow",
+                "description": "The application does not enforce the required order of steps, letting an attacker skip or jump workflow states (e.g. reach 'paid' without paying)."},
+    "CWE-472": {"title": "External Control of Assumed-Immutable Web Parameter",
+                "description": "A value the server assumes it controls (price, total, role) is actually client-controlled and trusted, enabling price/privilege tampering."},
 }
 
 # Default CWE per stage/crt_category family (fallback when a finding lacks one).
@@ -70,6 +76,10 @@ _CATEGORY_DEFAULT_CWE = {
     "xss_dom": "CWE-79", "ssrf": "CWE-918", "idor": "CWE-639",
     "rce": "CWE-78", "rce_ssti": "CWE-1336", "rce_el": "CWE-917",
     "rce_deserialization": "CWE-502",
+    "price_tampering": "CWE-472", "parameter_tampering": "CWE-472",
+    "workflow_bypass": "CWE-841", "quantity_tampering": "CWE-840",
+    "discount_abuse": "CWE-840", "role_tampering": "CWE-639",
+    "business_logic": "CWE-840", "parameter_pollution": "CWE-840",
 }
 
 

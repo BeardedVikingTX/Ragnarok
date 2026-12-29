@@ -669,6 +669,26 @@ webcheck:
   enabled: true
   max_paths: 12          # cap on curated sensitive-path GETs per host
 
+# -----------------------------------------------------------------------------
+# Stage 13 — Business logic flaw scanner.
+# ⚠️ Tampers and observes; NEVER completes a purchase/payment/transfer. Any
+# non-GET method or destructive endpoint (checkout/pay/transfer/delete/…) is
+# skipped unless allow_state_changing is explicitly true. When AI is enabled,
+# an agentic loop reviews each response and proposes the next value to try —
+# the script validates that proposal against scope + this safety gate first.
+# -----------------------------------------------------------------------------
+bizlogic:
+  enabled: true
+  payloads_file: "payloads/business_logic_flow_payloads.json"
+  inject_auth: true
+  require_url_inventory: true
+  rate_limit_seconds: 1.0
+  request_timeout: 10
+  max_pages_per_host: 50
+  max_requests_per_host: 400
+  max_ai_iterations: 3          # per parameter: how many times the AI may steer the next test
+  allow_state_changing: false   # ⚠️ opt-in — permits non-GET + destructive endpoints
+
 nikto:
   tuning: "123456789"
   maxtime: "10m"
@@ -798,13 +818,6 @@ rce:
 # Experimental stages (13-15) — implemented incrementally. Each stays disabled
 # and self-skips until its stage module ships a run_stage(). Safe to leave as-is.
 # -----------------------------------------------------------------------------
-bizlogic:
-  enabled: false
-  payloads_file: "payloads/business_logic_flaw_payloads.json"
-  rate_limit_seconds: 1.0
-  request_timeout: 10
-  inject_auth: true
-
 bfla:
   enabled: false
   payloads_file: "payloads/bfla_payloads.json"

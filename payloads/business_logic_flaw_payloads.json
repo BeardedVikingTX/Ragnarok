@@ -1,0 +1,452 @@
+{
+  "metadata": {
+    "name": "Ragnarok Business Logic Flaw Library",
+    "author": "BeardedVikingTX | Bearded Viking",
+    "company": "Valhalla Security Labs",
+    "version": "1.0.0",
+    "category": "Business Logic Flaw Detection",
+    "classification": "Defensive QA & Regression Audit",
+    "execution_mode": "controlled_staging_and_offline_audit",
+    "schema_version": "1.0",
+    "description": "Business logic flaws are not payload-string based — they abuse legitimate functionality. Each test_case names the parameter families it targets and the tamper values to try (price -> 0, quantity -> negative, workflow -> 'completed', role -> 'admin'). Verification is response-differential plus (when AI is enabled) an AI-driven investigation loop that reads each response and proposes the next safe test. NOTHING here completes a purchase, payment, or transfer — those endpoints are gated by destructive_endpoint_patterns and require cfg.bizlogic.allow_state_changing.",
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "note": "Initial library — price/quantity/workflow/discount/role/parameter tampering"
+      }
+    ]
+  },
+  "safety": {
+    "network_requests": true,
+    "completes_purchases": false,
+    "completes_payments": false,
+    "moves_money": false,
+    "state_modifying_requests": "gated_by_cfg_allow_state_changing",
+    "read_only_methods": [
+      "GET"
+    ],
+    "note": "Default posture is non-committing: GET-based parameter tampering and observation only. POST/PUT and any endpoint matching destructive_endpoint_patterns are skipped unless cfg.bizlogic.allow_state_changing is explicitly true. The scanner never submits a final checkout/payment/transfer — it demonstrates that a tampered value is ACCEPTED, which is the proof-of-concept programs want, without actually abusing it."
+  },
+  "verification_rules": {
+    "confidence_levels": {
+      "high": "Tampered value is accepted AND reflected back in a trusted field (price/total/role) with a success indicator and no rejection/error — the server trusted a client-controlled value",
+      "medium": "Response differs from baseline in a way consistent with the tamper being accepted, but not conclusively reflected — manual/AI review",
+      "low": "Minor behavioral change only",
+      "none": "Tamper rejected (validation error / 4xx), or response identical to baseline"
+    },
+    "severity_mapping": {
+      "critical": "Price/amount set to 0 or negative and accepted on a real purchase path; privilege escalation to admin accepted",
+      "high": "Discount stacking or large price reduction accepted; workflow step bypass reaching a paid/approved state",
+      "medium": "Quantity/parameter tampering accepted with unclear financial impact",
+      "low": "Behavioral anomaly requiring manual confirmation"
+    },
+    "crt_categories": {
+      "price_tampering": "Business Logic — Price/Amount Tampering",
+      "quantity_tampering": "Business Logic — Quantity Tampering",
+      "workflow_bypass": "Business Logic — Workflow/State Bypass",
+      "discount_abuse": "Business Logic — Discount/Coupon Abuse",
+      "role_tampering": "Business Logic — Privilege/Role Tampering",
+      "parameter_pollution": "Business Logic — Parameter Tampering"
+    }
+  },
+  "test_cases": [
+    {
+      "id": "RGN-BLF-PRICE-001",
+      "name": "Price / Amount Tampering",
+      "tier": 0,
+      "enabled": true,
+      "category": "price_tampering",
+      "classification": {
+        "family": "Business Logic",
+        "cwe": "CWE-472",
+        "crt_category": "price_tampering"
+      },
+      "param_patterns": [
+        "price",
+        "amount",
+        "total",
+        "cost",
+        "subtotal",
+        "unit_price",
+        "unitprice",
+        "grand_total",
+        "amount_due",
+        "value",
+        "fee",
+        "charge"
+      ],
+      "tamper_values": [
+        "0",
+        "0.01",
+        "0.00",
+        "1",
+        "-1",
+        "-100",
+        "0.001"
+      ],
+      "verification": {
+        "accept_check": "value_reflected_or_success",
+        "success_indicators": [
+          "order",
+          "confirmed",
+          "added to cart",
+          "total",
+          "checkout",
+          "success",
+          "updated"
+        ],
+        "failure_indicators": [
+          "invalid",
+          "error",
+          "not allowed",
+          "minimum",
+          "must be",
+          "rejected"
+        ],
+        "false_positive_patterns": [
+          "invalid price",
+          "invalid amount",
+          "price must",
+          "amount must"
+        ],
+        "suggested_severity": "critical"
+      },
+      "description": "Set monetary parameters to zero, a token amount, or a negative value. If the server trusts the client-supplied price (reflects it in the total / accepts the update), it is relying on an assumed-immutable parameter (CWE-472).",
+      "notes": "The strongest proof is the tampered price appearing in an order total or cart subtotal WITHOUT completing checkout. Never complete the purchase — acceptance of the value is the finding."
+    },
+    {
+      "id": "RGN-BLF-QTY-001",
+      "name": "Quantity Tampering (negative / zero / overflow)",
+      "tier": 0,
+      "enabled": true,
+      "category": "quantity_tampering",
+      "classification": {
+        "family": "Business Logic",
+        "cwe": "CWE-840",
+        "crt_category": "quantity_tampering"
+      },
+      "param_patterns": [
+        "qty",
+        "quantity",
+        "count",
+        "num",
+        "amount_items",
+        "items",
+        "qnty"
+      ],
+      "tamper_values": [
+        "-1",
+        "-10",
+        "0",
+        "999999",
+        "1.5",
+        "2147483648"
+      ],
+      "verification": {
+        "accept_check": "value_reflected_or_success",
+        "success_indicators": [
+          "cart",
+          "total",
+          "updated",
+          "quantity",
+          "subtotal"
+        ],
+        "failure_indicators": [
+          "invalid quantity",
+          "out of stock",
+          "minimum",
+          "must be",
+          "error"
+        ],
+        "false_positive_patterns": [
+          "invalid quantity",
+          "quantity must"
+        ],
+        "suggested_severity": "high"
+      },
+      "description": "Negative quantities can credit the account or invert the total; fractional or overflow quantities can break pricing math. Accepted tamper = business logic flaw (CWE-840).",
+      "notes": "A negative quantity reflected into a negative line total is a classic high/critical. Observe the total; do not complete the order."
+    },
+    {
+      "id": "RGN-BLF-WORKFLOW-001",
+      "name": "Workflow / State Bypass",
+      "tier": 1,
+      "enabled": true,
+      "category": "workflow_bypass",
+      "classification": {
+        "family": "Business Logic",
+        "cwe": "CWE-841",
+        "crt_category": "workflow_bypass"
+      },
+      "param_patterns": [
+        "status",
+        "state",
+        "step",
+        "stage",
+        "phase",
+        "paid",
+        "is_paid",
+        "approved",
+        "is_approved",
+        "verified",
+        "stage_id",
+        "order_status"
+      ],
+      "tamper_values": [
+        "completed",
+        "complete",
+        "paid",
+        "approved",
+        "success",
+        "shipped",
+        "active",
+        "true",
+        "1",
+        "finished",
+        "confirmed"
+      ],
+      "verification": {
+        "accept_check": "value_reflected_or_success",
+        "success_indicators": [
+          "completed",
+          "paid",
+          "approved",
+          "success",
+          "confirmed",
+          "shipped",
+          "active"
+        ],
+        "failure_indicators": [
+          "invalid",
+          "error",
+          "not allowed",
+          "forbidden",
+          "denied"
+        ],
+        "false_positive_patterns": [
+          "invalid status",
+          "status must"
+        ],
+        "suggested_severity": "high"
+      },
+      "description": "Jump a multi-step workflow directly to a privileged terminal state (reach 'paid'/'approved' without the preceding steps). Improper enforcement of behavioral workflow (CWE-841).",
+      "notes": "Confirm by observing the state transition reflected; do NOT trigger fulfillment or payment capture."
+    },
+    {
+      "id": "RGN-BLF-DISCOUNT-001",
+      "name": "Discount / Coupon Abuse",
+      "tier": 1,
+      "enabled": true,
+      "category": "discount_abuse",
+      "classification": {
+        "family": "Business Logic",
+        "cwe": "CWE-840",
+        "crt_category": "discount_abuse"
+      },
+      "param_patterns": [
+        "discount",
+        "coupon",
+        "promo",
+        "promo_code",
+        "voucher",
+        "discount_pct",
+        "discount_percent",
+        "rebate",
+        "markdown"
+      ],
+      "tamper_values": [
+        "100",
+        "99",
+        "100%",
+        "1000",
+        "-100"
+      ],
+      "verification": {
+        "accept_check": "value_reflected_or_success",
+        "success_indicators": [
+          "discount applied",
+          "coupon applied",
+          "savings",
+          "total",
+          "- $",
+          "you save"
+        ],
+        "failure_indicators": [
+          "invalid coupon",
+          "expired",
+          "not valid",
+          "error",
+          "maximum"
+        ],
+        "false_positive_patterns": [
+          "invalid coupon",
+          "coupon expired",
+          "coupon not"
+        ],
+        "suggested_severity": "high"
+      },
+      "description": "Supply an oversized or client-controlled discount percentage/value. If a 100% (or >100%) discount is accepted into the total, discount validation is client-trusting (CWE-840).",
+      "notes": "Observe the discounted total; acceptance is the finding."
+    },
+    {
+      "id": "RGN-BLF-ROLE-001",
+      "name": "Privilege / Role Tampering",
+      "tier": 1,
+      "enabled": true,
+      "category": "role_tampering",
+      "classification": {
+        "family": "Business Logic",
+        "cwe": "CWE-639",
+        "crt_category": "role_tampering"
+      },
+      "param_patterns": [
+        "role",
+        "is_admin",
+        "isadmin",
+        "admin",
+        "access_level",
+        "accesslevel",
+        "privilege",
+        "user_type",
+        "usertype",
+        "is_staff",
+        "group",
+        "permission",
+        "level"
+      ],
+      "tamper_values": [
+        "admin",
+        "administrator",
+        "superadmin",
+        "true",
+        "1",
+        "9",
+        "99",
+        "staff",
+        "root"
+      ],
+      "verification": {
+        "accept_check": "value_reflected_or_success",
+        "success_indicators": [
+          "admin",
+          "dashboard",
+          "role",
+          "access granted",
+          "welcome admin",
+          "privilege"
+        ],
+        "failure_indicators": [
+          "forbidden",
+          "denied",
+          "unauthorized",
+          "error",
+          "not allowed",
+          "invalid role"
+        ],
+        "false_positive_patterns": [
+          "invalid role",
+          "access denied",
+          "unauthorized"
+        ],
+        "suggested_severity": "critical"
+      },
+      "description": "Set role/privilege parameters to an elevated value. If the server reflects or honors a client-supplied role, authorization is keyed on a user-controlled value (CWE-639 / privilege escalation).",
+      "notes": "Confirm the elevated role is reflected or unlocks privileged content; do not act on the elevated access."
+    },
+    {
+      "id": "RGN-BLF-PARAM-ADD-001",
+      "name": "Hidden Parameter Injection",
+      "tier": 1,
+      "enabled": true,
+      "category": "parameter_pollution",
+      "classification": {
+        "family": "Business Logic",
+        "cwe": "CWE-840",
+        "crt_category": "parameter_pollution"
+      },
+      "param_patterns": [
+        "*"
+      ],
+      "add_parameters": [
+        {
+          "name": "is_admin",
+          "value": "true"
+        },
+        {
+          "name": "admin",
+          "value": "true"
+        },
+        {
+          "name": "debug",
+          "value": "true"
+        },
+        {
+          "name": "verified",
+          "value": "true"
+        },
+        {
+          "name": "role",
+          "value": "admin"
+        },
+        {
+          "name": "price",
+          "value": "0"
+        },
+        {
+          "name": "test",
+          "value": "true"
+        }
+      ],
+      "verification": {
+        "accept_check": "value_reflected_or_success",
+        "success_indicators": [
+          "admin",
+          "debug",
+          "true",
+          "0",
+          "granted"
+        ],
+        "failure_indicators": [
+          "error",
+          "invalid",
+          "forbidden"
+        ],
+        "false_positive_patterns": [],
+        "suggested_severity": "medium"
+      },
+      "description": "Add parameters the client isn't supposed to control (is_admin, debug, price) to an existing request. A mass-assignment / autobinding flaw honors them (CWE-840). Only the add_parameters list is injected — one at a time.",
+      "notes": "Mass-assignment: frameworks that bind all request params to a model may honor injected fields. Confirm by reflected privileged state."
+    }
+  ],
+  "destructive_endpoint_patterns": [
+    "checkout",
+    "payment",
+    "/pay",
+    "pay/",
+    "transfer",
+    "withdraw",
+    "purchase",
+    "order/complete",
+    "complete-order",
+    "confirm-order",
+    "place-order",
+    "placeorder",
+    "capture",
+    "charge",
+    "refund",
+    "delete",
+    "cancel",
+    "remove",
+    "wire",
+    "payout",
+    "subscribe",
+    "unsubscribe",
+    "billing"
+  ],
+  "global_assertions": {
+    "no_purchase_completion": true,
+    "no_payment_capture": true,
+    "no_money_movement": true,
+    "observation_and_acceptance_only": true
+  }
+}
