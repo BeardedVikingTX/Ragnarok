@@ -1,16 +1,32 @@
-# Ragnarok | Valhalla Security Labs
-# Core dependencies for offline data-model and configuration validation.
-# Tested locally with Python 3.12, Pydantic 2.13.4 and PyYAML 6.0.3.
-# Supported ranges below are not a complete lockfile or a claim that every
-# version in the range has been tested.
+# =============================================================================
+# Ragnarok — Python dependencies
+# Valhalla Security Labs  ·  github.com/BeardedVikingTX
 #
-# This is deliberately NOT an installation manifest for the live assessment
-# pipeline, optional external services, or third-party scanning executables.
-# Keep those separately controlled and reviewed before public distribution.
-rich>=13.0,<15.0
-pydantic>=2.0,<3.0
-PyYAML>=6.0,<7.0
+# Install:  see install.sh  (handles venv and no-venv / Kali PEP-668 automatically)
+# Manual :  pip install -r requirements.txt
+#           pip install -r requirements.txt --break-system-packages   # Kali, no venv
+#
+# NOTE: the external CLI tools (subfinder, httpx, nmap, ffuf, katana, nikto,
+# nuclei, zaproxy, apktool, apksigner) are NOT Python packages — install those
+# with your OS package manager / go install. This file is Python deps only.
+# =============================================================================
 
-# --- Optional (secret storage hardening — not required for plaintext default) ---
-# keyring        # values_store.backend: keyring  (OS keychain)
-# cryptography   # values_store.backend: encrypted (Fernet at-rest)
+# --- Core (required to run the pipeline) -------------------------------------
+PyYAML>=6.0            # config.yaml / values.yaml loading
+pydantic>=2.5          # lib/schema.py data models (Pydantic v2)
+rich>=13.0             # animated HUD / tables (falls back to plain text if absent)
+
+# --- AI integration (required for --ai true) ---------------------------------
+anthropic>=0.39        # Claude triage + agentic investigation loops
+
+# --- Secret storage backends (optional; plaintext vault works without these) -
+keyring>=24.0          # OS keyring backend for values_store
+cryptography>=42.0     # Fernet-encrypted vault backend for values_store
+
+# --- Optional parsers (graceful stdlib fallback if omitted) ------------------
+nmap2json>=0.0.5       # richer nmap XML parsing (stage03 uses stdlib XML if absent)
+
+# --- APK subsystem (Stage 0 — install when you use --apk) --------------------
+# Uncomment when the Android stage is in use:
+# masa-scan>=2.11
+# AndroidManifestExplorer>=4.1

@@ -12,8 +12,9 @@ Design goals:
   - Splits oversized dispatches cleanly on line boundaries using
     config.yaml's telegram.max_message_chars (default 3500, safely under
     Telegram's 4096-char ceiling).
-  - Never crashes a pipeline stage on network failure (unless
-    telegram.required is explicitly True).
+  - NEVER crashes or aborts a pipeline stage on a notification failure. A
+    broken Telegram token/chat is a side-channel problem, not a scan failure;
+    `telegram.required: true` only escalates the log, it never raises.
 """
 
 from __future__ import annotations
@@ -31,13 +32,52 @@ def escape_html(value: Any) -> str:
     return html.escape(str(value if value is not None else ""), quote=False)
 
 
+_TOKEN_PLACEHOLDERS = {
+    "", "changeme", "your_bot_token", "your-bot-token", "yourtoken", "token",
+    "none", "null", "<bot_token>", "<token>", "xxxx", "xxxxxx", "0",
+    "${values.telegram.bot_token}",
+}
+_CHAT_PLACEHOLDERS = {
+    "", "changeme", "your_chat_id", "none", "null", "<chat_id>", "0",
+    "${values.telegram.chat_id}",
+}
+
+
+def _clean(value: Any) -> str:
+    """Trim whitespace/newlines — a trailing newline in a pasted bot_token is the
+    single most common cause of Telegram HTTP 404 (the /bot<token> path 404s)."""
+    return str(value if value is not None else "").strip()
+
+
 def is_configured(cfg: dict) -> bool:
-    """Return True if Telegram notifications are enabled and credentials exist."""
+    """Return True if Telegram notifications are enabled and real credentials
+    exist. Whitespace is trimmed and obvious placeholders are rejected so a
+    half-filled config does not look configured (and then 404 at send time)."""
     tg = (cfg or {}).get("telegram", {}) or {}
     enabled = tg.get("enabled", "auto")
     if enabled is False or str(enabled).strip().lower() == "false":
         return False
-    return bool(tg.get("bot_token") and tg.get("chat_id"))
+    token = _clean(tg.get("bot_token"))
+    chat_id = _clean(tg.get("chat_id"))
+    if token.lower() in _TOKEN_PLACEHOLDERS or chat_id.lower() in _CHAT_PLACEHOLDERS:
+        return False
+    return bool(token and chat_id)
+
+
+def _diagnose(detail: str) -> str:
+    """Map a Telegram error string to a human hint about the likely cause."""
+    d = (detail or "").lower()
+    if "404" in d or "not found" in d and "chat" not in d:
+        return ("Telegram returned 404 — the bot_token is invalid, revoked, or has a stray "
+                "space/newline. Re-copy it from @BotFather (format: <digits>:<35-char-string>).")
+    if "chat not found" in d or "400" in d:
+        return ("Telegram rejected the chat_id — message the bot once (or add it to the group) "
+                "and confirm the numeric chat_id.")
+    if "401" in d or "unauthorized" in d:
+        return "Telegram returned 401 — the bot_token is not authorized (wrong or revoked token)."
+    if "403" in d or "forbidden" in d:
+        return "Telegram returned 403 — the bot was blocked or removed from the chat."
+    return "Telegram notification could not be delivered (network or API error)."
 
 
 def _chunk_message(text: str, max_chars: int) -> list[str]:
@@ -80,7 +120,7 @@ def _post_telegram(
     parse_mode: Optional[str],
     timeout: int,
 ) -> tuple[bool, str]:
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    url = f"https://api.telegram.org/bot{token.strip()}/sendMessage"
     payload: dict[str, Any] = {
         "chat_id": str(chat_id),
         "text": text,
@@ -123,8 +163,8 @@ def send_telegram(
         return False
 
     tg = (cfg or {}).get("telegram", {}) or {}
-    token = str(tg["bot_token"])
-    chat_id = str(tg["chat_id"])
+    token = _clean(tg.get("bot_token"))
+    chat_id = _clean(tg.get("chat_id"))
     timeout = int(tg.get("request_timeout_seconds", 10))
     max_chars = int(tg.get("max_message_chars", 3500))
     required = bool(tg.get("required", False))
@@ -144,10 +184,16 @@ def send_telegram(
 
         if not ok:
             all_ok = False
+            hint = _diagnose(detail)
+            # A notification channel must NEVER abort a security scan that has
+            # already done its work. `required` only escalates the log — it does
+            # not raise, and it does not fail the stage.
             if runner is not None:
-                runner.log_event(stage, "telegram", "notify_error", part=idx, error=detail)
-            if required:
-                raise RuntimeError(f"Telegram notification failed (required=true): {detail}")
+                runner.log_event(
+                    stage, "telegram",
+                    "notify_required_failed" if required else "notify_error",
+                    part=idx, error=detail, hint=hint, required=required,
+                )
         elif runner is not None:
             runner.log_event(stage, "telegram", "notify_ok", part=idx, total_parts=len(chunks))
 

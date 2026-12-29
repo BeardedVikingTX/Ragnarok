@@ -1,0 +1,289 @@
+{
+  "schema_version": "2.0",
+  "human_reviewed": false,
+  "_WARNING": "Auto-generated from a markdown policy by a best-effort parser. Re-read the original document and set human_reviewed=true yourself before this file is allowed to drive a run. Do not trust in_scope/out_of_scope or automated_tools_allowed blindly.",
+  "source_file": "valhalla_security_labs_hackerone_program.md",
+  "program_name": "Valhalla Security Labs",
+  "target_slug": "valhalla_security_labs",
+  "automated_tools_allowed": false,
+  "automated_tools_ban_evidence": [
+    "Use automated vulnerability scanners, bots, brute-force tools, LLMs, or generative AI to mass-generate or submit unverified reports. We only accept validated, human-verified vulnerabilities"
+  ],
+  "requires_research_header": "X-HackerOne-Research",
+  "safe_harbor_present": true,
+  "rules": {
+    "must": [
+      "Provide detailed, reproducible reports with clear proof of impact. Insufficient information may result in closure as Informative or N/A",
+      "Submit one vulnerability per report unless chaining multiple bugs is required to demonstrate security impact",
+      "Use your HackerOne email alias (<h1username>@wearehackerone.com) when creating test accounts on Valhalla Security Labs or MyCitadel properties, and comply with applicable terms of use",
+      "Identify all active HTTP/API testing traffic with the custom header: X-HackerOne-Research: <H1 username>",
+      "Reference the exact file path, line numbers, and commit SHA when reporting vulnerabilities discovered via our GitHub repositories"
+    ],
+    "must_not": [
+      "Use automated vulnerability scanners, bots, brute-force tools, LLMs, or generative AI to mass-generate or submit unverified reports. We only accept validated, human-verified vulnerabilities",
+      "Test, access, modify, or interact with accounts or data belonging to anyone other than yourself",
+      "Test unlisted domains, subdomains, IP ranges, or third-party infrastructure. Assets not explicitly listed in the Scope table are out of scope by default",
+      "Send excessive traffic, perform Denial of Service (DoS/DDoS) testing, or degrade service availability",
+      "Access or pivot into internal systems, administrative panels, hosting control panels, or server infrastructure beyond proving the initial vulnerability. If you discover an exposed internal endpoint, stop immediately and report it",
+      "Publicly disclose vulnerabilities, report contents, or communications without prior written authorization from Valhalla Security Labs"
+    ]
+  },
+  "in_scope": [
+    {
+      "asset": "https://mycitadel.lol",
+      "description": "Primary MyCitadel web platform. Priority focus on authentication, 2FA, envelope encryption, Stalker Shield privacy controls, encrypted messaging, and hard deletion.",
+      "restrictions": [
+        "No automated scanning on payment/Citadel+ checkout flows."
+      ],
+      "type": "Domain",
+      "coverage": "In Scope",
+      "max_severity": "Critical",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://mycitadel.lol**<br>Primary MyCitadel web platform. Priority focus on authentication, 2FA, envelope encryption, Stalker Shield privacy controls, encrypted messaging, and hard deletion.<br>**No automated scanning on payment/Citadel+ checkout flows.**",
+        "Domain",
+        "In Scope",
+        "Critical",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    },
+    {
+      "asset": "https://valhallasecuritylabs.com",
+      "description": "Valhalla Security Labs primary web property, contact/quote uplinks, and telemetry endpoints. Only this domain is in scope unless otherwise listed.",
+      "restrictions": [
+        "No automated scanning or DoS testing."
+      ],
+      "type": "Domain",
+      "coverage": "In Scope",
+      "max_severity": "Critical",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://valhallasecuritylabs.com**<br>Valhalla Security Labs primary web property, contact/quote uplinks, and telemetry endpoints. Only this domain is in scope unless otherwise listed.<br>**No automated scanning or DoS testing.**",
+        "Domain",
+        "In Scope",
+        "Critical",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    },
+    {
+      "asset": "https://arena.valhallasecuritylabs.com",
+      "description": "Official Valhalla Security Labs cybersecurity training platform. Features interactive CTF challenges, concealed Easter eggs, simulated XSS, SQLi, IDOR and RCE-risk investigations, player profiles, authentication, artifact analysis, flag validation, XP progression and competitive leaderboards.",
+      "restrictions": [
+        "Testing is restricted to designated CTF challenges and intentionally published training materials.",
+        "No automated vulnerability scanning against production services.",
+        "No denial-of-service, destructive testing, unauthorized account access or executable file uploads.",
+        "Other Valhalla Security Labs domains and shared hosting infrastructure are excluded.",
+        "Unintended security vulnerabilities must be reported privately."
+      ],
+      "type": "Domain",
+      "coverage": "In Scope (CTF Only)",
+      "max_severity": "N/A",
+      "bounty": "In-Game XP Only",
+      "raw_row": [
+        "**https://arena.valhallasecuritylabs.com**<br>Official Valhalla Security Labs cybersecurity training platform featuring interactive CTF challenges, hidden Easter eggs, simulated vulnerability investigations, artifact analysis and competitive leaderboards.<br>**Testing restricted to designated training exercises. Production infrastructure and unauthorized automated scanning are excluded.**",
+        "Domain",
+        "In Scope (CTF Only)",
+        "N/A",
+        "In-Game XP Only",
+        "Dec 28, 2026",
+        "N/A"
+      ]
+    },
+    {
+      "asset": "https://beardedviking.org",
+      "description": "Bearded Viking web property, booking/contact forms, and media endpoints. Only this domain is in scope.",
+      "restrictions": [
+        "No automated scanning or DoS testing."
+      ],
+      "type": "Domain",
+      "coverage": "In Scope",
+      "max_severity": "High",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://beardedviking.org**<br>Bearded Viking web property, booking/contact forms, and media endpoints. Only this domain is in scope.<br>**No automated scanning or DoS testing.**",
+        "Domain",
+        "In Scope",
+        "High",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    },
+    {
+      "asset": "https://github.com/BeardedVikingTX/API_MyCitadel",
+      "description": "MyCitadel zero-knowledge backend API source code. High priority for authentication, authorization (IDOR/BOLA), Argon2id/session logic, cryptographic implementation, and injection flaws.",
+      "restrictions": [],
+      "type": "Source Code",
+      "coverage": "In Scope",
+      "max_severity": "Critical",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://github.com/BeardedVikingTX/API_MyCitadel**<br>MyCitadel zero-knowledge backend API source code. High priority for authentication, authorization (IDOR/BOLA), Argon2id/session logic, cryptographic implementation, and injection flaws.",
+        "Source Code",
+        "In Scope",
+        "Critical",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    },
+    {
+      "asset": "https://github.com/BeardedVikingTX/MyCitadel",
+      "description": "MyCitadel web frontend and core platform source code. Priority focus on client-side encryption handling, XSS/CSRF, visibility enforcement, and session security.",
+      "restrictions": [],
+      "type": "Source Code",
+      "coverage": "In Scope",
+      "max_severity": "Critical",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://github.com/BeardedVikingTX/MyCitadel**<br>MyCitadel web frontend and core platform source code. Priority focus on client-side encryption handling, XSS/CSRF, visibility enforcement, and session security.",
+        "Source Code",
+        "In Scope",
+        "Critical",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    },
+    {
+      "asset": "https://github.com/BeardedVikingTX/MyCitadel_AndroidApp",
+      "description": "Native MyCitadel Android application source code. Priority focus on exported components, deep links, WebViews, secure local key/token storage, FCM push handling, and API auth integration.",
+      "restrictions": [],
+      "type": "Source Code",
+      "coverage": "In Scope",
+      "max_severity": "Critical",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://github.com/BeardedVikingTX/MyCitadel_AndroidApp**<br>Native MyCitadel Android application source code. Priority focus on exported components, deep links, WebViews, secure local key/token storage, FCM push handling, and API auth integration.",
+        "Source Code",
+        "In Scope",
+        "Critical",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    },
+    {
+      "asset": "https://github.com/BeardedVikingTX/Vendors_MyCitadel",
+      "description": "Vendor and third-party dependency repository for MyCitadel. Reports must demonstrate concrete exploitability within MyCitadel's live implementation (version-only CVE alerts without PoC are out of scope).",
+      "restrictions": [],
+      "type": "Source Code",
+      "coverage": "In Scope",
+      "max_severity": "High",
+      "bounty": "Eligible",
+      "raw_row": [
+        "**https://github.com/BeardedVikingTX/Vendors_MyCitadel**<br>Vendor and third-party dependency repository for MyCitadel. Reports must demonstrate concrete exploitability within MyCitadel's live implementation (version-only CVE alerts without PoC are out of scope).",
+        "Source Code",
+        "In Scope",
+        "High",
+        "Eligible",
+        "Dec 26, 2026",
+        "0 (0%)"
+      ]
+    }
+  ],
+  "in_scope_hosts": [
+    "mycitadel.lol",
+    "valhallasecuritylabs.com",
+    "beardedviking.org",
+    "arena.valhallasecuritylabs.com"
+  ],
+  "out_of_scope": [
+    "Third-party platforms, hosting providers, DNS providers, payment processors (e.g., Stripe), push notification infrastructure (e.g., Firebase Cloud Messaging), or GitHub's own platform infrastructure",
+    "Unlisted subdomains, staging/dev servers, VPNs, or personal infrastructure not explicitly listed in the Scope table",
+    "Third-party libraries inside Vendors_MyCitadel with known upstream CVEs unless you demonstrate a concrete, exploitable security impact within MyCitadel's live implementation",
+    "Deprecated or retired endpoints and domains",
+    "Any asset not explicitly listed in the Scope table is out of scope by default",
+    "Missing or misconfigured HTTP security headers (CSP, HSTS, X-Frame-Options, etc.) without a working exploit demonstrating real impact",
+    "SSL/TLS best-practice findings, cipher-suite warnings, or DNSSEC/SPF/DKIM/DMARC configuration reports without demonstrable exploitation",
+    "Self-XSS, clickjacking on pages with no sensitive actions, or bugs requiring unrealistic user interaction",
+    "Rate-limiting issues on non-critical endpoints (except brute-force against login, 2FA, or password reset)",
+    "Account enumeration on standard public login/registration forms (note: enumerating hidden/invisible MyCitadel accounts *is* in scope under Stalker Shield)",
+    "Denial of Service (DoS/DDoS), resource exhaustion, or spam/content-flooding",
+    "Social engineering (phishing, vishing, smishing, quishing) or physical security testing",
+    "Reports consisting solely of automated scanner output, outdated dependency version numbers without a working PoC in our app, or purely theoretical cryptographic weaknesses"
+  ],
+  "out_of_scope_assets": [
+    "Third-party platforms, hosting providers, DNS providers, payment processors (e.g., Stripe), push notification infrastructure (e.g., Firebase Cloud Messaging), or GitHub's own platform infrastructure",
+    "Unlisted subdomains, staging/dev servers, VPNs, or personal infrastructure not explicitly listed in the Scope table",
+    "Third-party libraries inside Vendors_MyCitadel with known upstream CVEs unless you demonstrate a concrete, exploitable security impact within MyCitadel's live implementation",
+    "Deprecated or retired endpoints and domains",
+    "Any asset not explicitly listed in the Scope table is out of scope by default"
+  ],
+  "out_of_scope_bugs": [
+    "Missing or misconfigured HTTP security headers (CSP, HSTS, X-Frame-Options, etc.) without a working exploit demonstrating real impact",
+    "SSL/TLS best-practice findings, cipher-suite warnings, or DNSSEC/SPF/DKIM/DMARC configuration reports without demonstrable exploitation",
+    "Self-XSS, clickjacking on pages with no sensitive actions, or bugs requiring unrealistic user interaction",
+    "Rate-limiting issues on non-critical endpoints (except brute-force against login, 2FA, or password reset)",
+    "Account enumeration on standard public login/registration forms (note: enumerating hidden/invisible MyCitadel accounts *is* in scope under Stalker Shield)",
+    "Denial of Service (DoS/DDoS), resource exhaustion, or spam/content-flooding",
+    "Social engineering (phishing, vishing, smishing, quishing) or physical security testing",
+    "Reports consisting solely of automated scanner output, outdated dependency version numbers without a working PoC in our app, or purely theoretical cryptographic weaknesses"
+  ],
+  "out_of_scope_hosts": [],
+  "asset_restrictions": {
+    "mycitadel.lol": [
+      "No automated scanning on payment/Citadel+ checkout flows."
+    ],
+    "valhallasecuritylabs.com": [
+      "No automated scanning or DoS testing."
+    ],
+    "beardedviking.org": [
+      "No automated scanning or DoS testing."
+    ]
+  },
+  "rewards": {
+    "currency_amounts_found": false,
+    "table": [
+      {
+        "asset_group": "MyCitadel Core, API & Android (mycitadel.lol, API_MyCitadel, MyCitadel_AndroidApp)",
+        "low": {
+          "raw": "Reputation + Hall of Fame ([Optional: $TBD])",
+          "amount_usd": null
+        },
+        "medium": {
+          "raw": "Reputation + Swag Tier 1 ([Optional: $TBD])",
+          "amount_usd": null
+        },
+        "high": {
+          "raw": "Reputation + Swag Tier 2 ([Optional: $TBD])",
+          "amount_usd": null
+        },
+        "critical": {
+          "raw": "Reputation + Exclusive Swag Pack + Hall of Fame Feature ([Optional: $TBD])",
+          "amount_usd": null
+        }
+      },
+      {
+        "asset_group": "All Other In-Scope Domains & Repos (valhallasecuritylabs.com, beardedviking.org, MyCitadel, Vendors_MyCitadel)",
+        "low": {
+          "raw": "Reputation + Hall of Fame ([Optional: $TBD])",
+          "amount_usd": null
+        },
+        "medium": {
+          "raw": "Reputation + Swag Tier 1 ([Optional: $TBD])",
+          "amount_usd": null
+        },
+        "high": {
+          "raw": "Reputation + Swag Tier 2 ([Optional: $TBD])",
+          "amount_usd": null
+        },
+        "critical": {
+          "raw": "Reputation + Exclusive Swag Pack ([Optional: $TBD])",
+          "amount_usd": null
+        }
+      }
+    ],
+    "reward_model": "points",
+    "default_points": {
+      "critical": 40,
+      "high": 20,
+      "medium": 10,
+      "low": 5
+    }
+  }
+}

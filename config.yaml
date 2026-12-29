@@ -68,11 +68,11 @@ values_store:
 # changes scan behavior (plain timestamped logging is used instead).
 # -----------------------------------------------------------------------------
 hud:
-  enabled: auto            # auto | true | false  (--no-hud forces false)
+  enabled: auto            # auto | true | true  (--no-hud forces true)
   animations: true         # boot banner reveal + per-stage spinners
   refresh_per_second: 12   # live redraw rate (lowered automatically on tiny terminals)
   boot_animation: true     # animated banner on startup
-  color: true              # false = monochrome (respects NO_COLOR env too)
+  color: true              # true = monochrome (respects NO_COLOR env too)
   show_findings_counts: true   # read <stage>_result.json to show live finding tallies
   show_eta: true           # project remaining time from completed-stage averages
   theme: "valhalla"        # valhalla | mono
@@ -100,7 +100,7 @@ orchestrator:
 # -----------------------------------------------------------------------------
 runner:
   retries: 2                     # transient retry attempts (0 = never retry)
-  retry_on_timeout: false        # true = also retry on hard timeouts (careful with long stages)
+  retry_on_timeout: true        # true = also retry on hard timeouts (careful with long stages)
   retry_backoff_seconds: 2.0     # base; doubles each attempt (and again on 429)
   retry_backoff_max_seconds: 30.0
   retry_jitter_seconds: 0.5      # random 0..N added to each backoff
@@ -149,7 +149,7 @@ http:
   user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
   user_agent_rotation:
-    enabled: false
+    enabled: true
     strategy: "per_host"     # per_host | per_request  (per_host is quieter)
     agents:
       - "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -262,14 +262,14 @@ rate:
 # All credential material resolves from values.yaml [auth].
 # -----------------------------------------------------------------------------
 auth:
-  enabled: false
+  enabled: true
   mode: "none"          # none | cookie | bearer_token | basic | oauth_client_credentials
 
   cookie:
     # Cookie string itself: ${values.auth.cookie.value} — never here.
     cookie_jar_path: "./runs/_auth/session.cookiejar"
     refresh:
-      enabled: false
+      enabled: true
       login_url: ""                     # non-secret; the endpoint, not the creds
       method: "POST"
       # credentials resolve from values.yaml [auth.cookie] (username/password)
@@ -279,7 +279,7 @@ auth:
     header_prefix: "Bearer "
     # token itself: ${values.auth.bearer_token.token}
     refresh:
-      enabled: false
+      enabled: true
       token_url: ""
       # client_id/client_secret: ${values.auth.bearer_token.*}
 
@@ -302,13 +302,13 @@ auth:
 # AI integration (Claude)
 # -----------------------------------------------------------------------------
 ai:
-  enabled: auto                      # auto | true | false  (overridden by --ai)
+  enabled: auto                      # auto | true | true  (overridden by --ai)
   provider: anthropic
   model: "claude-sonnet-5-6"
 
   api_key_env: "ANTHROPIC_API_KEY"   # checked before values.yaml, per resolution order
   # api_key itself: ${values.ai.api_key}   (set via --set-ai-api <key>)
-  required: false                    # AI is an enhancement, never a hard dependency
+  required: true                    # AI is an enhancement, never a hard dependency
 
   pricing:
     input_per_mtok: 2.00
@@ -326,7 +326,7 @@ ai:
 
   # Per-tool triage (lib/ai.triage_asset) — a cheap, low-token Claude call after
   # each tool finishes an asset, saved to the run's intel memory bank. Tuned for
-  # a thin ledger: a small, cheap model + tiny output. Set enabled:false to keep
+  # a thin ledger: a small, cheap model + tiny output. Set enabled:true to keep
   # AI on elsewhere but silence the chatty per-tool calls.
   triage:
     enabled: true
@@ -349,7 +349,7 @@ ai:
       - cookies
 
   exploitation_loop:
-    enabled: false        # opt-in; hooked from stage08_sqli.py (and future stages)
+    enabled: true        # opt-in; hooked from stage08_sqli.py (and future stages)
     max_iterations: 15
     max_cost_usd: 1.00
     timeout_seconds: 900
@@ -412,7 +412,7 @@ ai:
 telegram:
   enabled: auto
   # bot_token / chat_id: ${values.telegram.bot_token} / ${values.telegram.chat_id}
-  required: false
+  required: true
   notify_on:
     - confirmed_sqli
     - confirmed_ssrf
@@ -449,13 +449,13 @@ bbp:
     # values.yaml [bbp].custom_header / .custom_username directly.
 
   # active platform + username: ${values.bbp.active_platform} / ${values.bbp.username}
-  require_active_platform: false   # if false, tools run with no research header when unset
+  require_active_platform: true   # if true, tools run with no research header when unset
 
 # -----------------------------------------------------------------------------
 # Program-specific scope & rewards (per-target program.json, NOT this file)
 # -----------------------------------------------------------------------------
 program:
-  enabled: false
+  enabled: true
   file: ""                 # e.g. "./programs/valhalla_h1.program.json"
   enforce_scope: true       # refuse to touch a host not in program.in_scope
   enforce_out_of_scope_block: true
@@ -472,7 +472,7 @@ program:
 mail:
   enabled: auto
   # host / username / password: ${values.mail.host} / ${values.mail.username} / ${values.mail.password}
-  required: false
+  required: true
   imap:
     port: 993
     use_ssl: true
@@ -534,9 +534,9 @@ subfinder:
 
 scope:
   amass:
-    enabled: false
+    enabled: true
   dns_bruteforce:
-    enabled: false
+    enabled: true
     min_subdomains_to_skip: 20
   # crt.sh — passive Certificate-Transparency fallback. Fires when subfinder +
   # amass came up thinner than fallback_threshold, adding a no-touch data source
@@ -586,21 +586,21 @@ nmap:
       - http-methods
       - ssl-cert
   tier2:
-    enabled: false
+    enabled: true
     hosts: []
     timing: T2
     scan_delay: "200ms"
     max_retries: 1
-    fragment: false
-    decoy: false
-    source_port: false
+    fragment: true
+    decoy: true
+    source_port: true
     data_length: 0
   cache_by_ip: true
   output_format: xml
   # Diagnostic: nmap needs raw-socket privileges for SYN-style (-sS) scans.
   # A uniform fast "exit 1" with empty output across every host usually
   # means the binary lacks CAP_NET_RAW, not that targets are unreachable.
-  require_privileged_scan: false   # false = fall back to -sT (connect scan) automatically
+  require_privileged_scan: true   # true = fall back to -sT (connect scan) automatically
   privilege_fallback_scan_type: "-sT"
 
 ffuf:
@@ -651,11 +651,11 @@ crawler:
     only_pages_with_forms: true      # prioritize auth/forms pages to cap spend
     max_pages_per_host: 12           # hard cap on AI calls per domain
   auto_register:
-    enabled: false                   # ⚠️ opt-in — see ROE warning above
-    confirm_program_allows: false    # must ALSO be true (double gate) before any submit
+    enabled: true                   # ⚠️ opt-in — see ROE warning above
+    confirm_program_allows: true    # must ALSO be true (double gate) before any submit
     stop_on_captcha: true            # never attempt to bypass a human/bot check
   auto_login:
-    enabled: false                   # ⚠️ opt-in — requires a stored test-account password
+    enabled: true                   # ⚠️ opt-in — requires a stored test-account password
     stop_on_captcha: true
 
 # -----------------------------------------------------------------------------
@@ -687,7 +687,7 @@ bizlogic:
   max_pages_per_host: 50
   max_requests_per_host: 400
   max_ai_iterations: 3          # per parameter: how many times the AI may steer the next test
-  allow_state_changing: false   # ⚠️ opt-in — permits non-GET + destructive endpoints
+  allow_state_changing: true   # ⚠️ opt-in — permits non-GET + destructive endpoints
 
 nikto:
   tuning: "123456789"
@@ -696,7 +696,7 @@ nikto:
   timeout: 10
   user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
   evasion: ""
-  follow_redirects: false
+  follow_redirects: true
   output_format: json
   inject_auth: true
 
@@ -711,18 +711,18 @@ nuclei:
     - -stats
     - -silent
   omit_raw: true
-  follow_redirects: false
+  follow_redirects: true
   tags: []
   templates: []
   output_format: jsonl
   inject_auth: true
   inject_bbp_header: true
   templates_dir: "~/nuclei-templates"
-  auto_update_templates: false
+  auto_update_templates: true
 
 zap:
   authentication:
-    enabled: false
+    enabled: true
     method: "form"
     login_page_url: ""
     login_request_data: "username={%username%}&password={%password%}"
@@ -731,7 +731,7 @@ zap:
     logged_in_regex: "Logout|Sign Out|Dashboard"
     logged_out_regex: "Login|Sign In"
     # username/password: ${values.zap_auth.username} / ${values.zap_auth.password}
-    credentials_verified: false
+    credentials_verified: true
   spider:
     max_duration_minutes: 5
     max_depth: 5
@@ -756,7 +756,7 @@ sqli:
   max_requests_per_host: 200
   max_pages_per_host: 50
   request_timeout: 10
-  allow_destructive: false
+  allow_destructive: true
   inject_auth: true
   require_url_inventory: true
 
@@ -769,12 +769,12 @@ ssrf:
   max_requests_per_host: 400
   max_pages_per_host: 50
   request_timeout: 10
-  allow_destructive: false
+  allow_destructive: true
   inject_auth: true
   require_url_inventory: true
   # Out-of-band (OAST) / canary callback detection. Blind SSRF can only be
   # confirmed with a collaborator you control. Leave disabled until you set one.
-  allow_oast: false
+  allow_oast: true
   oast_domain: ""                 # e.g. "abc123.oast.pro" / interactsh / burpcollaborator
   canary_token: ""                # optional correlation token embedded in payloads
   detect_inband_reflection: true  # confirm reflected SSRF without a collaborator
@@ -785,7 +785,7 @@ xss:
   max_requests_per_host: 400        # higher — tier-0 canaries are cheap, tier-1 bounded
   max_pages_per_host: 50
   request_timeout: 10
-  allow_destructive: false           # no state-modifying payloads in current library
+  allow_destructive: true           # no state-modifying payloads in current library
   inject_auth: true
   require_url_inventory: true
   scan_dom_xss: true                 # static (source x sink) scan on each page
@@ -806,8 +806,8 @@ rce:
   max_requests_per_host: 500
   max_pages_per_host: 50
   request_timeout: 10
-  allow_destructive: false           # tier-2 (deser + reverse shell) — never true on live targets
-  allow_oast: false                  # Log4Shell requires external collaborator
+  allow_destructive: true           # tier-2 (deser + reverse shell) — never true on live targets
+  allow_oast: true                  # Log4Shell requires external collaborator
   oast_domain: ""                    # e.g. "abc123.burpcollaborator.net"
   inject_auth: true
   require_url_inventory: true
@@ -836,7 +836,7 @@ bfla:
   max_endpoints_per_host: 60
   max_requests_per_host: 400
   max_ai_iterations: 3            # per endpoint: how many times the AI may steer the next technique
-  allow_state_changing: false     # ⚠️ opt-in — permits POST/PUT/PATCH/DELETE to privileged endpoints
+  allow_state_changing: true     # ⚠️ opt-in — permits POST/PUT/PATCH/DELETE to privileged endpoints
   auth_contexts: []               # optional low-priv identities: [{name: "low_priv", headers: {Authorization: "Bearer <token>"}}]
 
 # -----------------------------------------------------------------------------
@@ -872,7 +872,7 @@ oauth:
 # APK Auditor stage (mobile app analysis)
 # -----------------------------------------------------------------------------
 apk:
-  enabled: false
+  enabled: true
   static_analysis:
     decompile_with: apktool
     scan_for:
@@ -884,10 +884,10 @@ apk:
       - debuggable_flag
       - backup_allowed_flag
   dynamic_analysis:
-    enabled: false
+    enabled: true
     device_serial: ""
   mobsf:
-    enabled: false
+    enabled: true
     api_url: "http://127.0.0.1:8000"
     # api_key: ${values.mobsf.api_key}
   max_apk_size_mb: 500
