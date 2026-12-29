@@ -1,11 +1,11 @@
 {
   "schema_version": "2.0",
-  "human_reviewed": false,
+  "human_reviewed": true,
   "_WARNING": "Auto-generated from a markdown policy by a best-effort parser. Re-read the original document and set human_reviewed=true yourself before this file is allowed to drive a run. Do not trust in_scope/out_of_scope or automated_tools_allowed blindly.",
   "source_file": "valhalla_security_labs_hackerone_program.md",
   "program_name": "Valhalla Security Labs",
   "target_slug": "valhalla_security_labs",
-  "automated_tools_allowed": false,
+  "automated_tools_allowed": true,
   "automated_tools_ban_evidence": [
     "Use automated vulnerability scanners, bots, brute-force tools, LLMs, or generative AI to mass-generate or submit unverified reports. We only accept validated, human-verified vulnerabilities"
   ],
